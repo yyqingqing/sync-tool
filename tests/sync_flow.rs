@@ -1,26 +1,57 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use sync_tool::app::config::RepoConfig;
-use sync_tool::app::sync_service::execute_linear_sync;
-use sync_tool::domain::error::GitError;
+use sync_tool::app::config::{AppConfig, GeneralConfig, RepoConfig, SafetyConfig};
+use sync_tool::app::manager::{GitFactory, RepoCommand, RepoManager};
+use sync_tool::app::sync_service::{SyncContext, execute_linear_sync};
+use sync_tool::domain::error::{GitError, StateStoreError};
 use sync_tool::domain::model::{
-    BranchDivergence, CommitStrategy, ConflictStrategy, FileSizeInfo, RepoStatusKind,
-    WorkingTreeChanges,
+    AppStateLedger, BranchDivergence, CommitStrategy, ConflictStrategy, FileSizeInfo,
+    RepoInspection, RepoPersistedState, RepoStatusKind, WorkingTreeChanges,
 };
-use sync_tool::domain::ports::GitPort;
+use sync_tool::domain::ports::{GitPort, StateStorePort, UiWakePort};
 use sync_tool::domain::safety::SafetyRules;
+use sync_tool::domain::strategy::ClockSnapshot;
 
-#[derive(Default)]
 struct MockGitState {
-    repo_exists: bool,
+    inspection: RepoInspection,
+    inspect_error: Option<String>,
     broken_state: bool,
     changes: WorkingTreeChanges,
     file_sizes: Vec<FileSizeInfo>,
     fetch_fails: bool,
+    has_local_commits: bool,
+    remote_branch_exists: bool,
     divergence: Option<BranchDivergence>,
     rebase_conflicts: bool,
     calls: Vec<String>,
+}
+
+impl Default for MockGitState {
+    fn default() -> Self {
+        Self {
+            inspection: RepoInspection {
+                path_exists: true,
+                is_git_repo: true,
+                current_branch: Some("main".into()),
+                detached_head: false,
+                remotes: vec!["origin".into()],
+                has_user_name: true,
+                has_user_email: true,
+            },
+            inspect_error: None,
+            broken_state: false,
+            changes: WorkingTreeChanges::default(),
+            file_sizes: Vec::new(),
+            fetch_fails: false,
+            has_local_commits: true,
+            remote_branch_exists: true,
+            divergence: None,
+            rebase_conflicts: false,
+            calls: Vec::new(),
+        }
+    }
 }
 
 struct MockGitPort {
@@ -40,8 +71,12 @@ impl MockGitPort {
 }
 
 impl GitPort for MockGitPort {
-    fn repo_exists(&self) -> bool {
-        self.state.lock().expect("mock lock").repo_exists
+    fn inspect(&self) -> Result<RepoInspection, GitError> {
+        let st = self.state.lock().expect("mock lock");
+        if let Some(err) = &st.inspect_error {
+            return Err(GitError::NotFound(err.clone()));
+        }
+        Ok(st.inspection.clone())
     }
 
     fn is_in_broken_git_state(&self) -> bool {
@@ -58,9 +93,9 @@ impl GitPort for MockGitPort {
 
     fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
         let mut st = self.state.lock().expect("mock lock");
-        st.calls
-            .push(format!("commit:{}", message.lines().next().unwrap_or("")));
+        st.calls.push(format!("commit:{message}"));
         st.changes = WorkingTreeChanges::default();
+        st.has_local_commits = true;
         Ok(())
     }
 
@@ -74,6 +109,14 @@ impl GitPort for MockGitPort {
             });
         }
         Ok(())
+    }
+
+    fn has_local_commits(&self) -> Result<bool, GitError> {
+        Ok(self.state.lock().expect("mock lock").has_local_commits)
+    }
+
+    fn remote_branch_exists(&self, _remote: &str, _branch: &str) -> Result<bool, GitError> {
+        Ok(self.state.lock().expect("mock lock").remote_branch_exists)
     }
 
     fn divergence(&self, _remote: &str, _branch: &str) -> Result<BranchDivergence, GitError> {
@@ -128,6 +171,13 @@ impl GitPort for MockGitPort {
         Ok(())
     }
 
+    fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.calls.push(format!("push_u:{remote}/{branch}"));
+        st.remote_branch_exists = true;
+        Ok(())
+    }
+
     fn push_conflict_backup_branch(
         &self,
         remote: &str,
@@ -143,6 +193,38 @@ impl GitPort for MockGitPort {
     }
 }
 
+struct MemoryStateStore {
+    ledger: Mutex<AppStateLedger>,
+}
+
+impl MemoryStateStore {
+    fn new(initial: AppStateLedger) -> Self {
+        Self {
+            ledger: Mutex::new(initial),
+        }
+    }
+
+    fn current(&self) -> AppStateLedger {
+        self.ledger.lock().expect("ledger lock").clone()
+    }
+}
+
+impl StateStorePort for MemoryStateStore {
+    fn load(&self) -> Result<AppStateLedger, StateStoreError> {
+        Ok(self.ledger.lock().expect("ledger lock").clone())
+    }
+
+    fn save(&self, ledger: &AppStateLedger) -> Result<(), StateStoreError> {
+        *self.ledger.lock().expect("ledger lock") = ledger.clone();
+        Ok(())
+    }
+}
+
+struct NoopWake;
+impl UiWakePort for NoopWake {
+    fn post_refresh(&self) {}
+}
+
 fn default_repo() -> RepoConfig {
     RepoConfig {
         name: "notes".into(),
@@ -155,6 +237,7 @@ fn default_repo() -> RepoConfig {
         schedule_times: vec![],
         remind_dirty_minutes: 60,
         conflict_strategy: ConflictStrategy::BackupBranch,
+        commit_message_template: None,
     }
 }
 
@@ -165,10 +248,48 @@ fn default_safety() -> SafetyRules {
     }
 }
 
+fn fixed_clock(year: i16, month: i8, day: i8, hour: u8, minute: u8) -> ClockSnapshot {
+    ClockSnapshot {
+        now: Instant::now(),
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second: 0,
+    }
+}
+
+fn make_ctx<'a>(
+    repo: &'a RepoConfig,
+    safety: &'a SafetyRules,
+    allow_auto_commit: bool,
+) -> SyncContext<'a> {
+    SyncContext {
+        repo,
+        safety,
+        machine_name: "HomePC",
+        commit_template: None,
+        include_commit_body: true,
+        clock: fixed_clock(2026, 12, 29, 20, 30),
+        allow_auto_commit,
+    }
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    pred()
+}
+
 #[test]
 fn commit_first_and_push_on_clean_session_sync() {
     let git = MockGitPort::new(MockGitState {
-        repo_exists: true,
         changes: WorkingTreeChanges {
             modified: vec!["笔记.md".into()],
             ..Default::default()
@@ -179,15 +300,18 @@ fn commit_first_and_push_on_clean_session_sync() {
         }),
         ..Default::default()
     });
+    let repo = default_repo();
+    let safety = default_safety();
 
-    let outcome = execute_linear_sync(&git, &default_repo(), &default_safety(), "HomePC", true);
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, true));
     assert_eq!(outcome.status, RepoStatusKind::Synced);
     assert!(outcome.working_tree_clean);
+    assert!(outcome.committed);
     assert!(!outcome.should_pause);
     assert_eq!(
         git.calls(),
         vec![
-            "commit:sync(HomePC): 更新 笔记.md",
+            "commit:sync(HomePC): 更新 笔记.md\n\n修改:\n- 笔记.md",
             "fetch:origin",
             "push:origin/main",
         ]
@@ -197,7 +321,6 @@ fn commit_first_and_push_on_clean_session_sync() {
 #[test]
 fn rebase_conflict_aborts_and_pushes_backup_branch() {
     let git = MockGitPort::new(MockGitState {
-        repo_exists: true,
         divergence: Some(BranchDivergence {
             ahead: 1,
             behind: 1,
@@ -205,8 +328,10 @@ fn rebase_conflict_aborts_and_pushes_backup_branch() {
         rebase_conflicts: true,
         ..Default::default()
     });
+    let repo = default_repo();
+    let safety = default_safety();
 
-    let outcome = execute_linear_sync(&git, &default_repo(), &default_safety(), "HomePC", false);
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, false));
     assert_eq!(outcome.status, RepoStatusKind::Conflict);
     assert!(outcome.should_pause);
     assert_eq!(
@@ -223,15 +348,16 @@ fn rebase_conflict_aborts_and_pushes_backup_branch() {
 #[test]
 fn safety_fuse_trips_and_pauses_without_committing() {
     let git = MockGitPort::new(MockGitState {
-        repo_exists: true,
         changes: WorkingTreeChanges {
             deleted: (0..12).map(|i| format!("file_{i}.md")).collect(),
             ..Default::default()
         },
         ..Default::default()
     });
+    let repo = default_repo();
+    let safety = default_safety();
 
-    let outcome = execute_linear_sync(&git, &default_repo(), &default_safety(), "HomePC", true);
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, true));
     assert_eq!(outcome.status, RepoStatusKind::FuseTripped);
     assert!(outcome.should_pause);
     assert!(git.calls().is_empty());
@@ -240,7 +366,6 @@ fn safety_fuse_trips_and_pauses_without_committing() {
 #[test]
 fn fetch_timeout_degrades_to_offline_pending_after_local_commit() {
     let git = MockGitPort::new(MockGitState {
-        repo_exists: true,
         changes: WorkingTreeChanges {
             added: vec!["离线笔记.md".into()],
             ..Default::default()
@@ -248,12 +373,496 @@ fn fetch_timeout_degrades_to_offline_pending_after_local_commit() {
         fetch_fails: true,
         ..Default::default()
     });
+    let repo = default_repo();
+    let safety = default_safety();
 
-    let outcome = execute_linear_sync(&git, &default_repo(), &default_safety(), "HomePC", true);
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, true));
     assert_eq!(outcome.status, RepoStatusKind::OfflinePending);
     assert!(outcome.working_tree_clean);
+    assert!(outcome.committed);
     assert_eq!(
         git.calls(),
-        vec!["commit:sync(HomePC): 新增 离线笔记.md", "fetch:origin"]
+        vec![
+            "commit:sync(HomePC): 新增 离线笔记.md\n\n新增:\n- 离线笔记.md",
+            "fetch:origin",
+        ]
     );
+}
+
+#[test]
+fn git_ready_rejects_mismatched_branch_detached_head_and_missing_identity() {
+    let repo = default_repo();
+    let safety = default_safety();
+
+    let wrong_branch = MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            current_branch: Some("dev".into()),
+            ..MockGitState::default().inspection
+        },
+        ..Default::default()
+    });
+    let out = execute_linear_sync(&wrong_branch, &make_ctx(&repo, &safety, true));
+    assert_eq!(out.status, RepoStatusKind::NotReady);
+    assert!(out.detail.contains("dev"));
+    assert!(wrong_branch.calls().is_empty());
+
+    let detached = MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            current_branch: None,
+            detached_head: true,
+            ..MockGitState::default().inspection
+        },
+        ..Default::default()
+    });
+    assert_eq!(
+        execute_linear_sync(&detached, &make_ctx(&repo, &safety, false)).status,
+        RepoStatusKind::NotReady
+    );
+
+    let missing_id = MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            has_user_email: false,
+            ..MockGitState::default().inspection
+        },
+        ..Default::default()
+    });
+    assert_eq!(
+        execute_linear_sync(&missing_id, &make_ctx(&repo, &safety, false)).status,
+        RepoStatusKind::NotReady
+    );
+}
+
+#[test]
+fn first_push_establishes_upstream_when_remote_branch_absent() {
+    let git = MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            added: vec!["README.md".into()],
+            ..Default::default()
+        },
+        has_local_commits: false,
+        remote_branch_exists: false,
+        ..Default::default()
+    });
+    let repo = default_repo();
+    let safety = default_safety();
+    let ctx = SyncContext {
+        commit_template: Some("init({{host}}): {{date}} {{summary}}"),
+        include_commit_body: false,
+        ..make_ctx(&repo, &safety, true)
+    };
+
+    let outcome = execute_linear_sync(&git, &ctx);
+    assert_eq!(outcome.status, RepoStatusKind::Synced);
+    assert!(outcome.committed);
+    assert_eq!(
+        git.calls(),
+        vec![
+            "commit:init(HomePC): 2026-12-29 新增 README.md",
+            "fetch:origin",
+            "push_u:origin/main",
+        ]
+    );
+}
+
+#[test]
+fn manager_catches_up_missed_scheduled_slot_and_persists_ledger() {
+    let mut initial_ledger = AppStateLedger::default();
+    initial_ledger.repos.insert(
+        "archive".into(),
+        RepoPersistedState {
+            last_scheduled_slot: Some("2026-12-28 18:00".into()),
+            ..Default::default()
+        },
+    );
+    let store = Arc::new(MemoryStateStore::new(initial_ledger));
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            modified: vec!["昨日未推.md".into()],
+            ..Default::default()
+        },
+        divergence: Some(BranchDivergence {
+            ahead: 1,
+            behind: 0,
+        }),
+        ..Default::default()
+    }));
+
+    let mut repo = default_repo();
+    repo.name = "archive".into();
+    repo.strategy = CommitStrategy::Scheduled;
+    repo.schedule_times = vec!["12:00".into(), "18:00".into(), "23:00".into()];
+
+    let config = AppConfig {
+        general: GeneralConfig {
+            catch_up_missed_schedule: true,
+            ..Default::default()
+        },
+        safety: SafetyConfig::default(),
+        repos: vec![repo],
+    };
+
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+    let morning = fixed_clock(2026, 12, 29, 9, 0);
+
+    let manager = RepoManager::start_with_clock(
+        &config,
+        factory,
+        Arc::clone(&store) as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+        morning,
+    );
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        store
+            .current()
+            .repos
+            .get("archive")
+            .and_then(|s| s.last_scheduled_slot.as_deref())
+            == Some("2026-12-28 23:00")
+    }));
+
+    let calls = git.calls();
+    assert!(calls.iter().any(|c| c.starts_with("commit:")));
+    assert!(calls.iter().any(|c| c == "push:origin/main"));
+
+    manager.broadcast(RepoCommand::Shutdown);
+}
+
+#[test]
+fn manager_persists_pause_across_restarts_and_preserves_timer_on_hot_reload() {
+    let mut initial_ledger = AppStateLedger::default();
+    initial_ledger.repos.insert(
+        "paused-repo".into(),
+        RepoPersistedState {
+            paused: true,
+            pause_reason: Some("单次删除超过阈值".into()),
+            ..Default::default()
+        },
+    );
+    let store = Arc::new(MemoryStateStore::new(initial_ledger));
+
+    let paused_git = Arc::new(MockGitPort::new(MockGitState::default()));
+    let session_git = Arc::new(MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            modified: vec!["草稿.md".into()],
+            ..Default::default()
+        },
+        divergence: Some(BranchDivergence {
+            ahead: 1,
+            behind: 0,
+        }),
+        ..Default::default()
+    }));
+    let added_git = Arc::new(MockGitPort::new(MockGitState::default()));
+
+    let p_git = Arc::clone(&paused_git);
+    let s_git = Arc::clone(&session_git);
+    let a_git = Arc::clone(&added_git);
+    let factory: GitFactory = Arc::new(move |repo, _| match repo.name.as_str() {
+        "paused-repo" => Arc::clone(&p_git) as Arc<dyn GitPort>,
+        "session-repo" => Arc::clone(&s_git) as Arc<dyn GitPort>,
+        _ => Arc::clone(&a_git) as Arc<dyn GitPort>,
+    });
+
+    let mut repo_paused = default_repo();
+    repo_paused.name = "paused-repo".into();
+    let mut repo_session = default_repo();
+    repo_session.name = "session-repo".into();
+    repo_session.idle_commit_minutes = 10;
+
+    let start_instant = Instant::now();
+    let start_clock = ClockSnapshot {
+        now: start_instant,
+        year: 2026,
+        month: 12,
+        day: 29,
+        hour: 10,
+        minute: 0,
+        second: 0,
+    };
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![repo_paused.clone(), repo_session.clone()],
+    };
+
+    let manager = RepoManager::start_with_clock(
+        &config,
+        factory,
+        Arc::clone(&store) as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+        start_clock,
+    );
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        let snaps = manager.snapshots_ordered();
+        snaps.len() == 2
+            && snaps[0].status == RepoStatusKind::Paused
+            && snaps[1].status == RepoStatusKind::Dirty
+    }));
+    // Paused repo did not touch Git on startup.
+    assert!(paused_git.calls().is_empty());
+
+    // Hot-reload adding a 3rd repo without modifying `session-repo`.
+    let mut repo_added = default_repo();
+    repo_added.name = "added-repo".into();
+    let reloaded_cfg = AppConfig {
+        repos: vec![repo_paused, repo_session, repo_added],
+        ..config
+    };
+    manager.reload_config_with_clock(&reloaded_cfg, start_clock);
+
+    // Tick 10 minutes after startup: `session-repo` preserved its startup dirty timer and commits!
+    let tick_after_idle = ClockSnapshot {
+        now: start_instant + Duration::from_secs(10 * 60),
+        minute: 10,
+        ..start_clock
+    };
+    manager.send_to("session-repo", RepoCommand::StrategyTick(tick_after_idle));
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        session_git.calls().iter().any(|c| c.starts_with("commit:"))
+    }));
+
+    manager.shutdown_and_join();
+}
+
+#[test]
+fn file_changed_preserves_not_ready_alert_status() {
+    let store = Arc::new(MemoryStateStore::new(AppStateLedger::default()));
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            current_branch: Some("dev".into()),
+            ..MockGitState::default().inspection
+        },
+        ..Default::default()
+    }));
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![default_repo()],
+    };
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        store as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+    );
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager
+            .snapshots_ordered()
+            .first()
+            .is_some_and(|s| s.status == RepoStatusKind::NotReady)
+    }));
+
+    // Burst of file change events must never mask the `NotReady` alert back to `Dirty`.
+    for _ in 0..50 {
+        manager.send_to("notes", RepoCommand::FileChanged);
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        manager.snapshots_ordered()[0].status,
+        RepoStatusKind::NotReady
+    );
+
+    manager.shutdown_and_join();
+}
+
+#[test]
+fn hot_reload_prunes_removed_repo_from_state_ledger() {
+    let mut initial = AppStateLedger::default();
+    initial.repos.insert(
+        "old-repo".into(),
+        RepoPersistedState {
+            paused: true,
+            pause_reason: Some("旧仓库暂停".into()),
+            ..Default::default()
+        },
+    );
+    let store = Arc::new(MemoryStateStore::new(initial));
+    let factory: GitFactory =
+        Arc::new(|_, _| Arc::new(MockGitPort::new(MockGitState::default())) as Arc<dyn GitPort>);
+
+    let mut old_repo = default_repo();
+    old_repo.name = "old-repo".into();
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![old_repo],
+    };
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        Arc::clone(&store) as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+    );
+
+    let empty_cfg = AppConfig {
+        repos: vec![],
+        ..config
+    };
+    manager.reload_config(&empty_cfg);
+
+    assert!(!store.current().repos.contains_key("old-repo"));
+    assert!(manager.snapshots_ordered().is_empty());
+
+    manager.shutdown_and_join();
+}
+
+struct DelayingStateStore {
+    ledger: Mutex<AppStateLedger>,
+}
+
+impl StateStorePort for DelayingStateStore {
+    fn load(&self) -> Result<AppStateLedger, StateStoreError> {
+        Ok(self.ledger.lock().expect("delay store lock").clone())
+    }
+
+    fn save(&self, ledger: &AppStateLedger) -> Result<(), StateStoreError> {
+        std::thread::sleep(Duration::from_millis(10));
+        *self.ledger.lock().expect("delay store lock") = ledger.clone();
+        Ok(())
+    }
+}
+
+#[test]
+fn concurrent_manual_sync_commits_do_not_lose_ledger_updates() {
+    let store = Arc::new(DelayingStateStore {
+        ledger: Mutex::new(AppStateLedger::default()),
+    });
+
+    let repos: Vec<RepoConfig> = (1..=4)
+        .map(|i| {
+            let mut r = default_repo();
+            r.name = format!("repo-{i}");
+            r
+        })
+        .collect();
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos,
+    };
+
+    let factory: GitFactory = Arc::new(|repo, _| {
+        Arc::new(MockGitPort::new(MockGitState {
+            changes: WorkingTreeChanges {
+                modified: vec![format!("{}.md", repo.name)],
+                ..Default::default()
+            },
+            divergence: Some(BranchDivergence {
+                ahead: 1,
+                behind: 0,
+            }),
+            ..Default::default()
+        })) as Arc<dyn GitPort>
+    });
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        Arc::clone(&store) as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::Dirty)
+    }));
+
+    manager.broadcast(RepoCommand::ManualSync);
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::Synced)
+    }));
+    manager.shutdown_and_join();
+
+    let persisted = store.ledger.lock().expect("delay store lock");
+    for i in 1..=4 {
+        let name = format!("repo-{i}");
+        assert!(
+            persisted
+                .repos
+                .get(&name)
+                .and_then(|s| s.last_auto_commit_at.as_ref())
+                .is_some(),
+            "missing persisted commit timestamp for {name}"
+        );
+    }
+}
+
+#[test]
+fn resuming_paused_repo_adopts_remaining_dirty_changes_for_session_timer() {
+    let mut initial = AppStateLedger::default();
+    initial.repos.insert(
+        "notes".into(),
+        RepoPersistedState {
+            paused: true,
+            pause_reason: Some("之前熔断".into()),
+            ..Default::default()
+        },
+    );
+    let store = Arc::new(MemoryStateStore::new(initial));
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            modified: vec!["恢复后的改动.md".into()],
+            ..Default::default()
+        },
+        divergence: Some(BranchDivergence {
+            ahead: 1,
+            behind: 0,
+        }),
+        ..Default::default()
+    }));
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![default_repo()],
+    };
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        store as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Paused
+    }));
+
+    // Resume repo: startup never tracked dirty state, so resume must adopt it automatically.
+    manager.set_repo_paused("notes", false);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Dirty
+    }));
+
+    let future_tick = ClockSnapshot {
+        now: Instant::now() + Duration::from_secs(26 * 60),
+        year: 2026,
+        month: 12,
+        day: 29,
+        hour: 21,
+        minute: 30,
+        second: 0,
+    };
+    manager.send_to("notes", RepoCommand::StrategyTick(future_tick));
+    assert!(wait_until(Duration::from_secs(2), || {
+        git.calls().iter().any(|c| c.starts_with("commit:"))
+    }));
+
+    manager.shutdown_and_join();
 }

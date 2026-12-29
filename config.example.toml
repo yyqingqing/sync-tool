@@ -1,12 +1,12 @@
 # sync-tool 示例配置文件
 #
-# 默认加载路径：%APPDATA%\sync-tool\config.toml
+# 默认加载路径：%APPDATA%\sync-tool\config.toml（首次启动若不存在会自动生成默认配置）
 # 也可通过命令行指定：sync-tool.exe --config C:\path\to\config.toml
 
 [general]
 # 后台轻量 git fetch 巡检间隔（秒），拉取不产生任何提交
 poll_interval_seconds = 300
-# 单条 git 网络命令超时上限（秒）
+# 单条 git 命令执行超时上限（秒，覆盖网络及本地 Git 命令）
 git_timeout_seconds = 30
 # Windows 锁屏时立即对有改动的仓库执行会话收尾同步
 sync_on_lock = true
@@ -16,9 +16,14 @@ sync_on_sleep_or_shutdown = true
 pull_on_unlock_or_wake = true
 # 本机标识（用于提交信息与冲突分支名；留空则自动读取系统主机名）
 machine_name = "HomePC"
-# [M2 规划] 可选自定义提交标题模板与错过定点补账开关（设计见 docs/架构与设计方案.md）
+# 可选：自定义 git.exe 绝对路径；留空默认使用系统 PATH 中的 git
+# git_path = "C:\\Program Files\\Git\\cmd\\git.exe"
+# 可选：全局提交标题模板，支持变量 {{host}} / {{date}} / {{time}} / {{count}} / {{summary}}
 # commit_message_template = "sync({{host}}): {{date}} {{summary}}"
-# catch_up_missed_schedule = true
+# 提交时是否在标题下方附带按类型分组的文件变更明细正文
+include_commit_body = true
+# 定点打卡（scheduled）策略在开机检测到残留改动且错过最近定点时，是否自动补打 1 次
+catch_up_missed_schedule = true
 
 [safety]
 # 单文件大小上限（MB），超出则触发熔断暂停自动提交
@@ -45,6 +50,8 @@ strategy = "session"              # 可选：session | scheduled | assist
 idle_commit_minutes = 25          # 停笔静默 25 分钟后打包提交
 max_session_minutes = 120         # 连续编辑满 2 小时兜底提交一次
 conflict_strategy = "backup_branch" # 可选：backup_branch | pause
+# 可选：单仓覆盖全局 commit_message_template
+# commit_message_template = "notes({{host}}): {{summary}}"
 
 # 仓库 2：归档知识库 —— 定点打卡（固定时间统一打包）
 # [[repos]]

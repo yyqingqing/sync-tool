@@ -1,17 +1,26 @@
 use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::bounded;
 use jiff::ZonedDateTime;
+use tracing::warn;
 
 use crate::domain::error::GitError;
-use crate::domain::model::{BranchDivergence, FileSizeInfo, WorkingTreeChanges};
+use crate::domain::model::{BranchDivergence, FileSizeInfo, RepoInspection, WorkingTreeChanges};
 use crate::domain::ports::GitPort;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Cap captured stdout/stderr per `git` invocation to guard against unbounded memory growth.
+const MAX_GIT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bounded wait when reclaiming stdout/stderr reader threads after killing a timed-out `git.exe`.
+const TIMEOUT_READER_RECLAIM_WAIT: Duration = Duration::from_millis(500);
 
 /// Infrastructure adapter executing system `git.exe` so Windows proxies, GCM credentials,
 /// and Chinese filenames work natively without `libgit2` incompatibilities.
@@ -19,21 +28,59 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct GitCliAdapter {
     repo_path: PathBuf,
     timeout: Duration,
+    git_bin: PathBuf,
+    cached_git_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl GitCliAdapter {
     pub fn new(repo_path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self::with_git_bin(repo_path, timeout, None)
+    }
+
+    pub fn with_git_bin(
+        repo_path: impl Into<PathBuf>,
+        timeout: Duration,
+        git_bin: Option<PathBuf>,
+    ) -> Self {
+        let resolved_bin = git_bin
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("git"));
         Self {
             repo_path: repo_path.into(),
             timeout,
+            git_bin: resolved_bin,
+            cached_git_dir: Arc::new(Mutex::new(None)),
         }
     }
 
+    /// Standalone folder probe helper (usable by UI folder pickers to auto-detect Git metadata).
+    pub fn inspect_path(
+        repo_path: impl Into<PathBuf>,
+        timeout: Duration,
+        git_bin: Option<PathBuf>,
+    ) -> Result<RepoInspection, GitError> {
+        let adapter = Self::with_git_bin(repo_path, timeout, git_bin);
+        adapter.inspect()
+    }
+
     fn run(&self, args: &[&str]) -> Result<String, GitError> {
-        let mut cmd = Command::new("git");
-        cmd.current_dir(&self.repo_path)
-            .args(["-c", "core.quotepath=false"])
-            .args(args)
+        self.run_in_dir(Some(&self.repo_path), true, args)
+    }
+
+    fn run_in_dir(
+        &self,
+        dir: Option<&Path>,
+        disable_quotepath: bool,
+        args: &[&str],
+    ) -> Result<String, GitError> {
+        let mut cmd = Command::new(&self.git_bin);
+        if let Some(work_dir) = dir {
+            cmd.current_dir(work_dir);
+        }
+        if disable_quotepath {
+            cmd.args(["-c", "core.quotepath=false"]);
+        }
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -44,26 +91,33 @@ impl GitCliAdapter {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| GitError::SpawnFailed(e.to_string()))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                GitError::NotFound(self.git_bin.display().to_string())
+            } else {
+                GitError::SpawnFailed(e.to_string())
+            }
+        })?;
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        // Drain stdout/stderr concurrently to avoid OS pipe buffer deadlocks on large outputs.
+        // Drain stdout/stderr concurrently with a bounded cap to avoid pipe deadlocks and OOM.
+        let (stdout_tx, stdout_rx) = bounded::<String>(1);
         let stdout_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut out) = stdout_pipe {
-                let _ = out.read_to_string(&mut buf);
+            let mut buf = Vec::new();
+            if let Some(out) = stdout_pipe {
+                let _ = out.take(MAX_GIT_OUTPUT_BYTES).read_to_end(&mut buf);
             }
-            buf
+            let _ = stdout_tx.send(String::from_utf8_lossy(&buf).into_owned());
         });
+
+        let (stderr_tx, stderr_rx) = bounded::<String>(1);
         let stderr_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut err) = stderr_pipe {
-                let _ = err.read_to_string(&mut buf);
+            let mut buf = Vec::new();
+            if let Some(err) = stderr_pipe {
+                let _ = err.take(MAX_GIT_OUTPUT_BYTES).read_to_end(&mut buf);
             }
-            buf
+            let _ = stderr_tx.send(String::from_utf8_lossy(&buf).into_owned());
         });
 
         let start = Instant::now();
@@ -79,6 +133,8 @@ impl GitCliAdapter {
             if start.elapsed() >= self.timeout {
                 let _ = child.kill();
                 let _ = child.wait();
+                reclaim_reader_bounded(stdout_rx, stdout_reader, &args_joined, "stdout");
+                reclaim_reader_bounded(stderr_rx, stderr_reader, &args_joined, "stderr");
                 return Err(GitError::Timeout {
                     args: args_joined,
                     timeout_secs: self.timeout.as_secs(),
@@ -87,8 +143,10 @@ impl GitCliAdapter {
             std::thread::sleep(Duration::from_millis(25));
         };
 
-        let stdout = stdout_reader.join().unwrap_or_default();
-        let stderr = stderr_reader.join().unwrap_or_default();
+        let stdout = stdout_rx.recv().unwrap_or_default();
+        let stderr = stderr_rx.recv().unwrap_or_default();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
 
         if !status.success() {
             return Err(GitError::CommandFailed {
@@ -100,15 +158,147 @@ impl GitCliAdapter {
 
         Ok(stdout)
     }
+
+    fn resolve_git_dir_uncached(&self) -> Result<Option<PathBuf>, GitError> {
+        match self.run(&["rev-parse", "--git-dir"]) {
+            Ok(out) => {
+                let trimmed = out.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                let candidate = PathBuf::from(trimmed);
+                let resolved = if candidate.is_absolute() {
+                    candidate
+                } else {
+                    self.repo_path.join(candidate)
+                };
+                if let Ok(mut cache) = self.cached_git_dir.lock() {
+                    *cache = Some(resolved.clone());
+                }
+                Ok(Some(resolved))
+            }
+            Err(GitError::CommandFailed { .. }) => {
+                if let Ok(mut cache) = self.cached_git_dir.lock() {
+                    *cache = None;
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn resolve_git_dir(&self) -> Option<PathBuf> {
+        if let Ok(cache) = self.cached_git_dir.lock()
+            && let Some(dir) = cache.as_ref()
+            && dir.exists()
+        {
+            return Some(dir.clone());
+        }
+        self.resolve_git_dir_uncached().ok().flatten()
+    }
+}
+
+fn reclaim_reader_bounded(
+    rx: crossbeam_channel::Receiver<String>,
+    handle: std::thread::JoinHandle<()>,
+    args: &str,
+    stream: &str,
+) {
+    if rx.recv_timeout(TIMEOUT_READER_RECLAIM_WAIT).is_ok() {
+        let _ = handle.join();
+    } else {
+        warn!(
+            args = %args,
+            stream = %stream,
+            "git 超时终止后管道仍被子孙进程占用，放弃同步等待读线程以避免阻塞"
+        );
+    }
+}
+
+/// Parse `git config --get-regexp ^user\.(name|email)$` respecting Git's last-entry-wins order.
+fn parse_git_identity_output(raw: &str) -> (bool, bool) {
+    let mut has_name = false;
+    let mut has_email = false;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("user.name")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            has_name = !rest.trim().is_empty();
+        } else if let Some(rest) = line.strip_prefix("user.email")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            has_email = !rest.trim().is_empty();
+        }
+    }
+    (has_name, has_email)
 }
 
 impl GitPort for GitCliAdapter {
-    fn repo_exists(&self) -> bool {
-        self.repo_path.exists()
+    fn inspect(&self) -> Result<RepoInspection, GitError> {
+        if !self.repo_path.is_dir() {
+            return Ok(RepoInspection {
+                path_exists: false,
+                ..Default::default()
+            });
+        }
+
+        // Single call verifies both `git.exe` availability and valid repo/worktree metadata.
+        let Some(_git_dir) = self.resolve_git_dir_uncached()? else {
+            return Ok(RepoInspection {
+                path_exists: true,
+                is_git_repo: false,
+                ..Default::default()
+            });
+        };
+
+        let (current_branch, detached_head) =
+            match self.run(&["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+                Ok(out) => {
+                    let branch = out.trim().to_string();
+                    if branch.is_empty() {
+                        (None, true)
+                    } else {
+                        (Some(branch), false)
+                    }
+                }
+                Err(_) => {
+                    let has_head = self
+                        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])
+                        .is_ok();
+                    (None, has_head)
+                }
+            };
+
+        let remotes = self
+            .run(&["remote"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        let (has_user_name, has_user_email) =
+            match self.run(&["config", "--get-regexp", "^user\\.(name|email)$"]) {
+                Ok(out) => parse_git_identity_output(&out),
+                Err(_) => (false, false),
+            };
+
+        Ok(RepoInspection {
+            path_exists: true,
+            is_git_repo: true,
+            current_branch,
+            detached_head,
+            remotes,
+            has_user_name,
+            has_user_email,
+        })
     }
 
     fn is_in_broken_git_state(&self) -> bool {
-        let git_dir = self.repo_path.join(".git");
+        let git_dir = self
+            .resolve_git_dir()
+            .unwrap_or_else(|| self.repo_path.join(".git"));
         [
             "MERGE_HEAD",
             "REBASE_HEAD",
@@ -121,8 +311,8 @@ impl GitPort for GitCliAdapter {
     }
 
     fn status(&self) -> Result<WorkingTreeChanges, GitError> {
-        let out = self.run(&["status", "--porcelain=v1", "-uall"])?;
-        Ok(parse_porcelain_status(&out))
+        let out = self.run(&["status", "--porcelain=v1", "-uall", "-z"])?;
+        Ok(parse_porcelain_z(&out))
     }
 
     fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
@@ -152,6 +342,23 @@ impl GitPort for GitCliAdapter {
         Ok(())
     }
 
+    fn has_local_commits(&self) -> Result<bool, GitError> {
+        match self.run(&["rev-parse", "--verify", "--quiet", "HEAD"]) {
+            Ok(_) => Ok(true),
+            Err(GitError::CommandFailed { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
+        let target = format!("refs/remotes/{remote}/{branch}");
+        match self.run(&["rev-parse", "--verify", "--quiet", &target]) {
+            Ok(_) => Ok(true),
+            Err(GitError::CommandFailed { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
         let range = format!("HEAD...{remote}/{branch}");
         let out = self.run(&["rev-list", "--left-right", "--count", &range])?;
@@ -159,11 +366,19 @@ impl GitPort for GitCliAdapter {
         let ahead = parts
             .next()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+            .ok_or_else(|| GitError::CommandFailed {
+                args: format!("rev-list --left-right --count {range}"),
+                code: Some(0),
+                stderr: format!("无法解析分支差异输出: {}", out.trim()),
+            })?;
         let behind = parts
             .next()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+            .ok_or_else(|| GitError::CommandFailed {
+                args: format!("rev-list --left-right --count {range}"),
+                code: Some(0),
+                stderr: format!("无法解析分支差异输出: {}", out.trim()),
+            })?;
         Ok(BranchDivergence { ahead, behind })
     }
 
@@ -184,6 +399,11 @@ impl GitPort for GitCliAdapter {
 
     fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
         self.run(&["push", remote, branch])?;
+        Ok(())
+    }
+
+    fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.run(&["push", "-u", remote, branch])?;
         Ok(())
     }
 
@@ -210,24 +430,43 @@ impl GitPort for GitCliAdapter {
     }
 }
 
-pub fn parse_porcelain_status(raw: &str) -> WorkingTreeChanges {
+/// Lossless parser for `git status --porcelain=v1 -uall -z` output.
+/// Handles Chinese paths, spaces, quotes, mixed staged/unstaged flags, and `R`/`C` pairs.
+pub fn parse_porcelain_z(raw: &str) -> WorkingTreeChanges {
     let mut changes = WorkingTreeChanges::default();
-    for line in raw.lines() {
-        if line.len() < 4 {
+    let mut entries = raw.split('\0');
+
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
             continue;
         }
-        let status = &line[..2];
-        let path = line[3..].trim().trim_matches('"').to_string();
-        if status == "??" || status.contains('A') {
+        let status = &entry[..2];
+        let path = entry[3..].to_string();
+        if path.is_empty() {
+            continue;
+        }
+
+        let bytes = status.as_bytes();
+        let is_rename_or_copy = matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C');
+
+        if is_rename_or_copy {
+            let old_path = entries.next().unwrap_or_default();
+            let display = if old_path.is_empty() {
+                path.clone()
+            } else {
+                format!("{old_path} -> {path}")
+            };
+            changes.renamed.push(display);
+            changes.renamed_target_paths.push(path);
+        } else if status == "??" || (bytes[0] == b'A' && bytes[1] != b'D') {
             changes.added.push(path);
-        } else if status.contains('D') {
+        } else if bytes[0] == b'D' || bytes[1] == b'D' {
             changes.deleted.push(path);
-        } else if status.contains('R') || status.contains('C') {
-            changes.renamed.push(path);
         } else {
             changes.modified.push(path);
         }
     }
+
     changes
 }
 
@@ -236,11 +475,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_chinese_porcelain_paths() {
-        let output = "?? 1-4 传输与熔断.md\n M 1-1 节点层.md\n D 旧草稿.md\n";
-        let changes = parse_porcelain_status(output);
-        assert_eq!(changes.added, vec!["1-4 传输与熔断.md"]);
+    fn parses_nul_delimited_porcelain_with_chinese_spaces_and_renames() {
+        let raw = concat!(
+            "?? 1-4 传输 与 熔断.md\0",
+            " M 1-1 节点层.md\0",
+            "R  目录/新名称 笔记.md\0目录/旧名称.md\0",
+            "AM 新增并修改.md\0",
+            " D 旧草稿.md\0",
+            "AD 暂存后删除.md\0",
+        );
+        let changes = parse_porcelain_z(raw);
+        assert_eq!(changes.added, vec!["1-4 传输 与 熔断.md", "新增并修改.md"]);
         assert_eq!(changes.modified, vec!["1-1 节点层.md"]);
-        assert_eq!(changes.deleted, vec!["旧草稿.md"]);
+        assert_eq!(
+            changes.renamed,
+            vec!["目录/旧名称.md -> 目录/新名称 笔记.md"]
+        );
+        assert_eq!(changes.renamed_target_paths, vec!["目录/新名称 笔记.md"]);
+        assert_eq!(changes.deleted, vec!["旧草稿.md", "暂存后删除.md"]);
+        assert!(
+            changes
+                .changed_content_paths()
+                .contains(&"目录/新名称 笔记.md".to_string())
+        );
+    }
+
+    #[test]
+    fn identity_parser_applies_last_entry_wins_precedence() {
+        let raw = "user.name GlobalAlice\nuser.email alice@example.com\nuser.name \n";
+        assert_eq!(parse_git_identity_output(raw), (false, true));
+
+        let restored = "user.name GlobalAlice\nuser.name LocalBob\nuser.email bob@example.com\n";
+        assert_eq!(parse_git_identity_output(restored), (true, true));
     }
 }

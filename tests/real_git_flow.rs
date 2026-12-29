@@ -1,0 +1,493 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sync_tool::app::config::RepoConfig;
+use sync_tool::app::sync_service::{SyncContext, execute_linear_sync};
+use sync_tool::domain::model::{CommitStrategy, ConflictStrategy, RepoStatusKind};
+use sync_tool::domain::ports::GitPort;
+use sync_tool::domain::safety::SafetyRules;
+use sync_tool::domain::strategy::ClockSnapshot;
+use sync_tool::infra::git_cli::GitCliAdapter;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "sync-tool-real-git-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp workspace");
+        Self { root }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git_cmd(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "core.quotepath=false"])
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_bare_remote(path: &Path) {
+    fs::create_dir_all(path).expect("create bare dir");
+    git_cmd(path, &["init", "--bare", "-b", "main"]);
+}
+
+fn init_local_repo(path: &Path, remote_path: &Path, user_name: &str, user_email: &str) {
+    fs::create_dir_all(path).expect("create local dir");
+    git_cmd(path, &["init", "-b", "main"]);
+    git_cmd(path, &["config", "user.name", user_name]);
+    git_cmd(path, &["config", "user.email", user_email]);
+    let remote_str = remote_path.to_string_lossy().to_string();
+    git_cmd(path, &["remote", "add", "origin", &remote_str]);
+}
+
+fn clone_local_repo(remote_path: &Path, dst: &Path, user_name: &str, user_email: &str) {
+    let parent = dst.parent().expect("clone parent");
+    let remote_str = remote_path.to_string_lossy().to_string();
+    let dst_str = dst.to_string_lossy().to_string();
+    git_cmd(parent, &["clone", "-b", "main", &remote_str, &dst_str]);
+    git_cmd(dst, &["config", "user.name", user_name]);
+    git_cmd(dst, &["config", "user.email", user_email]);
+}
+
+fn make_repo_cfg(name: &str, path: &Path) -> RepoConfig {
+    RepoConfig {
+        name: name.into(),
+        path: path.to_path_buf(),
+        remote: "origin".into(),
+        branch: "main".into(),
+        strategy: CommitStrategy::Session,
+        idle_commit_minutes: 25,
+        max_session_minutes: 120,
+        schedule_times: vec![],
+        remind_dirty_minutes: 60,
+        conflict_strategy: ConflictStrategy::BackupBranch,
+        commit_message_template: None,
+    }
+}
+
+fn make_clock() -> ClockSnapshot {
+    ClockSnapshot {
+        now: Instant::now(),
+        year: 2026,
+        month: 12,
+        day: 29,
+        hour: 21,
+        minute: 15,
+        second: 0,
+    }
+}
+
+#[test]
+fn real_git_first_push_chinese_spaces_and_rename_with_template() {
+    let ws = TempWorkspace::new("first-push");
+    let remote = ws.path("remote.git");
+    let local = ws.path("device-a");
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+
+    let inspection = GitCliAdapter::inspect_path(&local, Duration::from_secs(15), None)
+        .expect("inspect succeeds");
+    assert!(inspection.path_exists);
+    assert!(inspection.is_git_repo);
+    assert_eq!(inspection.current_branch.as_deref(), Some("main"));
+    assert!(!inspection.detached_head);
+    assert_eq!(inspection.remotes, vec!["origin"]);
+    assert!(inspection.has_user_name);
+    assert!(inspection.has_user_email);
+
+    let note_dir = local.join("第一章 笔记");
+    fs::create_dir_all(&note_dir).expect("create subdir");
+    fs::write(note_dir.join("架构 设计.md"), "# 初始架构\n").expect("write chinese note");
+
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+    let repo_cfg = make_repo_cfg("notes", &local);
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+
+    let ctx = SyncContext {
+        repo: &repo_cfg,
+        safety: &safety,
+        machine_name: "DeviceA",
+        commit_template: Some("sync({{host}}): {{date}} {{summary}}"),
+        include_commit_body: true,
+        clock: make_clock(),
+        allow_auto_commit: true,
+    };
+
+    let first_outcome = execute_linear_sync(&adapter, &ctx);
+    assert_eq!(first_outcome.status, RepoStatusKind::Synced);
+    assert!(first_outcome.committed);
+    assert!(
+        adapter
+            .remote_branch_exists("origin", "main")
+            .expect("remote branch exists after first push")
+    );
+
+    // Rename the Chinese spaced file and sync again.
+    git_cmd(
+        &local,
+        &[
+            "mv",
+            "第一章 笔记/架构 设计.md",
+            "第一章 笔记/新架构 终版.md",
+        ],
+    );
+    let rename_outcome = execute_linear_sync(&adapter, &ctx);
+    assert_eq!(rename_outcome.status, RepoStatusKind::Synced);
+    assert!(rename_outcome.committed);
+
+    let latest_msg = git_cmd(&local, &["log", "-1", "--format=%B"]);
+    assert!(
+        latest_msg.contains("sync(DeviceA): 2026-12-29"),
+        "unexpected commit message: {latest_msg}"
+    );
+    assert!(
+        latest_msg.contains("第一章 笔记/新架构 终版.md"),
+        "expected unescaped chinese path in commit message: {latest_msg}"
+    );
+}
+
+#[test]
+fn real_git_dual_device_linear_ff_and_rebase_without_merge_commits() {
+    let ws = TempWorkspace::new("dual-linear");
+    let remote = ws.path("remote.git");
+    let dev_a = ws.path("device-a");
+    let dev_b = ws.path("device-b");
+
+    init_bare_remote(&remote);
+    init_local_repo(&dev_a, &remote, "Alice", "alice@example.com");
+    fs::write(dev_a.join("索引.md"), "# 初始目录\n").expect("write seed");
+
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+    let adapter_a = GitCliAdapter::new(&dev_a, Duration::from_secs(15));
+    let cfg_a = make_repo_cfg("notes", &dev_a);
+
+    let seed = execute_linear_sync(
+        &adapter_a,
+        &SyncContext {
+            repo: &cfg_a,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(seed.status, RepoStatusKind::Synced);
+
+    clone_local_repo(&remote, &dev_b, "Bob", "bob@example.com");
+    let adapter_b = GitCliAdapter::new(&dev_b, Duration::from_secs(15));
+    let cfg_b = make_repo_cfg("notes", &dev_b);
+
+    // Device A pushes a new note; Device B fast-forward pulls it.
+    fs::write(dev_a.join("设备A笔记.md"), "来自 A\n").expect("write A1");
+    let out_a1 = execute_linear_sync(
+        &adapter_a,
+        &SyncContext {
+            repo: &cfg_a,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(out_a1.status, RepoStatusKind::Synced);
+
+    let out_b_ff = execute_linear_sync(
+        &adapter_b,
+        &SyncContext {
+            repo: &cfg_b,
+            safety: &safety,
+            machine_name: "DeviceB",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: false,
+        },
+    );
+    assert_eq!(out_b_ff.status, RepoStatusKind::Synced);
+    assert!(dev_b.join("设备A笔记.md").exists());
+
+    // Diverge cleanly on two different files: A commits & pushes, then B commits & linearly rebases.
+    fs::write(dev_a.join("A2.md"), "A2\n").expect("write A2");
+    let out_a2 = execute_linear_sync(
+        &adapter_a,
+        &SyncContext {
+            repo: &cfg_a,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(out_a2.status, RepoStatusKind::Synced);
+
+    fs::write(dev_b.join("B2.md"), "B2\n").expect("write B2");
+    let out_b2 = execute_linear_sync(
+        &adapter_b,
+        &SyncContext {
+            repo: &cfg_b,
+            safety: &safety,
+            machine_name: "DeviceB",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(out_b2.status, RepoStatusKind::Synced);
+    assert!(dev_b.join("A2.md").exists());
+    assert!(dev_b.join("B2.md").exists());
+
+    // Strictly linear history: zero merge commits.
+    let merge_count = git_cmd(&dev_b, &["rev-list", "--merges", "--count", "HEAD"]);
+    assert_eq!(merge_count.trim(), "0");
+}
+
+#[test]
+fn real_git_same_line_conflict_aborts_cleanly_and_pushes_backup_branch() {
+    let ws = TempWorkspace::new("conflict");
+    let remote = ws.path("remote.git");
+    let dev_a = ws.path("device-a");
+    let dev_b = ws.path("device-b");
+
+    init_bare_remote(&remote);
+    init_local_repo(&dev_a, &remote, "Alice", "alice@example.com");
+    fs::write(dev_a.join("共享笔记.md"), "第一行原文\n").expect("write shared");
+
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+    let adapter_a = GitCliAdapter::new(&dev_a, Duration::from_secs(15));
+    let cfg_a = make_repo_cfg("notes", &dev_a);
+
+    assert_eq!(
+        execute_linear_sync(
+            &adapter_a,
+            &SyncContext {
+                repo: &cfg_a,
+                safety: &safety,
+                machine_name: "DeviceA",
+                commit_template: None,
+                include_commit_body: true,
+                clock: make_clock(),
+                allow_auto_commit: true,
+            },
+        )
+        .status,
+        RepoStatusKind::Synced
+    );
+
+    clone_local_repo(&remote, &dev_b, "Bob", "bob@example.com");
+    let adapter_b = GitCliAdapter::new(&dev_b, Duration::from_secs(15));
+    let cfg_b = make_repo_cfg("notes", &dev_b);
+
+    // Both devices modify the same line differently.
+    fs::write(dev_a.join("共享笔记.md"), "第一行被设备A修改\n").expect("edit A");
+    assert_eq!(
+        execute_linear_sync(
+            &adapter_a,
+            &SyncContext {
+                repo: &cfg_a,
+                safety: &safety,
+                machine_name: "DeviceA",
+                commit_template: None,
+                include_commit_body: true,
+                clock: make_clock(),
+                allow_auto_commit: true,
+            },
+        )
+        .status,
+        RepoStatusKind::Synced
+    );
+
+    fs::write(dev_b.join("共享笔记.md"), "第一行被设备B修改\n").expect("edit B");
+    let conflict_out = execute_linear_sync(
+        &adapter_b,
+        &SyncContext {
+            repo: &cfg_b,
+            safety: &safety,
+            machine_name: "DeviceB",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+
+    assert_eq!(conflict_out.status, RepoStatusKind::Conflict);
+    assert!(conflict_out.should_pause);
+    assert!(!adapter_b.is_in_broken_git_state());
+
+    let content_b = fs::read_to_string(dev_b.join("共享笔记.md")).expect("read file B");
+    assert!(
+        !content_b.contains("<<<<<<<"),
+        "conflict markers must never be left in working tree"
+    );
+    assert_eq!(content_b.trim(), "第一行被设备B修改");
+
+    let remote_heads = git_cmd(
+        &remote,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    assert!(
+        remote_heads
+            .lines()
+            .any(|b| b.starts_with("conflict/DeviceB-")),
+        "expected conflict backup branch on remote, got: {remote_heads}"
+    );
+}
+
+#[test]
+fn real_git_not_ready_guards_and_file_size_fuse() {
+    let ws = TempWorkspace::new("guards");
+    let remote = ws.path("remote.git");
+    let local = ws.path("device-a");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+    fs::write(local.join("init.md"), "seed\n").expect("write init");
+
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+    let cfg = make_repo_cfg("notes", &local);
+    let tight_safety = SafetyRules {
+        max_file_size_mb: 1,
+        max_delete_count_per_commit: 10,
+    };
+
+    assert_eq!(
+        execute_linear_sync(
+            &adapter,
+            &SyncContext {
+                repo: &cfg,
+                safety: &tight_safety,
+                machine_name: "DeviceA",
+                commit_template: None,
+                include_commit_body: true,
+                clock: make_clock(),
+                allow_auto_commit: true,
+            },
+        )
+        .status,
+        RepoStatusKind::Synced
+    );
+
+    // 1. Switch to `dev` branch -> must return NotReady and NEVER checkout `main`.
+    git_cmd(&local, &["checkout", "-b", "dev"]);
+    let wrong_branch_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &tight_safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(wrong_branch_out.status, RepoStatusKind::NotReady);
+    assert_eq!(
+        git_cmd(&local, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "dev"
+    );
+
+    // 2. Detached HEAD -> NotReady.
+    git_cmd(&local, &["checkout", "--detach", "HEAD"]);
+    let detached_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &tight_safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: false,
+        },
+    );
+    assert_eq!(detached_out.status, RepoStatusKind::NotReady);
+
+    // 3. Switch back to `main`, clear local user.name -> NotReady.
+    git_cmd(&local, &["checkout", "main"]);
+    git_cmd(&local, &["config", "--local", "user.name", ""]);
+    let no_id_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &tight_safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(no_id_out.status, RepoStatusKind::NotReady);
+
+    // 4. Restore identity, drop a 2 MB binary file -> FuseTripped & paused without committing.
+    git_cmd(&local, &["config", "--local", "user.name", "Alice"]);
+    fs::write(local.join("huge.bin"), vec![0u8; 2 * 1024 * 1024]).expect("write 2MB file");
+    let fuse_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &tight_safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(fuse_out.status, RepoStatusKind::FuseTripped);
+    assert!(fuse_out.should_pause);
+    assert!(!fuse_out.committed);
+}

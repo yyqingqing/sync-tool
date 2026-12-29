@@ -1,17 +1,21 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::error::ConfigError;
 use crate::domain::model::{CommitStrategy, ConflictStrategy};
 use crate::domain::safety::SafetyRules;
 use crate::domain::strategy::{StrategyPolicy, parse_hh_mm};
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Top-level application configuration loaded from `config.toml`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub general: GeneralConfig,
@@ -21,12 +25,12 @@ pub struct AppConfig {
     pub repos: Vec<RepoConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     /// Background lightweight `git fetch` interval in seconds.
     pub poll_interval_seconds: u64,
-    /// Timeout for each network Git command (`fetch` / `push` / `pull`) in seconds.
+    /// Timeout for each Git command execution (both network and local) in seconds.
     pub git_timeout_seconds: u64,
     /// Flush dirty repos when Windows session locks (`Win+L`).
     pub sync_on_lock: bool,
@@ -36,6 +40,14 @@ pub struct GeneralConfig {
     pub pull_on_unlock_or_wake: bool,
     /// Machine label used in commit messages and conflict backup branches.
     pub machine_name: Option<String>,
+    /// Optional custom path to `git.exe`; defaults to `"git"` on `PATH`.
+    pub git_path: Option<PathBuf>,
+    /// Optional global commit subject template (`{{host}}`, `{{date}}`, `{{time}}`, `{{count}}`, `{{summary}}`).
+    pub commit_message_template: Option<String>,
+    /// Whether to append the categorized file list body below the commit subject.
+    pub include_commit_body: bool,
+    /// Whether `scheduled` repos catch up the most recent missed slot on startup when dirty.
+    pub catch_up_missed_schedule: bool,
 }
 
 impl Default for GeneralConfig {
@@ -47,11 +59,15 @@ impl Default for GeneralConfig {
             sync_on_sleep_or_shutdown: true,
             pull_on_unlock_or_wake: true,
             machine_name: None,
+            git_path: None,
+            commit_message_template: None,
+            include_commit_body: true,
+            catch_up_missed_schedule: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SafetyConfig {
     /// Maximum allowed single file size (MB) before tripping the auto-commit fuse.
@@ -88,7 +104,7 @@ impl SafetyConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RepoConfig {
     pub name: String,
     pub path: PathBuf,
@@ -108,6 +124,9 @@ pub struct RepoConfig {
     pub remind_dirty_minutes: u64,
     #[serde(default)]
     pub conflict_strategy: ConflictStrategy,
+    /// Optional per-repo commit subject template overriding `general.commit_message_template`.
+    #[serde(default)]
+    pub commit_message_template: Option<String>,
 }
 
 impl RepoConfig {
@@ -124,6 +143,20 @@ impl RepoConfig {
             schedule_slots,
             remind_dirty_minutes: self.remind_dirty_minutes,
         }
+    }
+
+    pub fn effective_commit_template<'a>(&'a self, general: &'a GeneralConfig) -> Option<&'a str> {
+        self.commit_message_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                general
+                    .commit_message_template
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 }
 
@@ -149,26 +182,86 @@ fn default_remind_dirty_minutes() -> u64 {
 
 impl AppConfig {
     /// Resolve default external runtime directory (`%APPDATA%\sync-tool` on Windows).
-    pub fn default_app_dir() -> Result<PathBuf> {
-        let base = BaseDirs::new().context("无法获取系统用户配置目录")?;
+    pub fn default_app_dir() -> Result<PathBuf, ConfigError> {
+        let base = BaseDirs::new().ok_or(ConfigError::AppDirUnavailable)?;
         Ok(base.config_dir().join("sync-tool"))
     }
 
-    pub fn default_config_path() -> Result<PathBuf> {
+    pub fn default_config_path() -> Result<PathBuf, ConfigError> {
         Ok(Self::default_app_dir()?.join("config.toml"))
     }
 
-    pub fn default_log_dir() -> Result<PathBuf> {
+    pub fn default_state_path() -> Result<PathBuf, ConfigError> {
+        Ok(Self::default_app_dir()?.join("state.toml"))
+    }
+
+    pub fn default_log_dir() -> Result<PathBuf, ConfigError> {
         Ok(Self::default_app_dir()?.join("logs"))
     }
 
-    pub fn load_from_path(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("无法读取配置文件: {}", path.display()))?;
-        let config: Self = toml::from_str(&content)
-            .with_context(|| format!("配置文件 TOML 语法或字段错误: {}", path.display()))?;
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path).map_err(|source| ConfigError::ReadFailed {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let config: Self = toml::from_str(&content).map_err(|e| ConfigError::ParseFailed {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Load an existing config file, or initialize a default empty-repo `config.toml` on first run.
+    pub fn load_or_create_default(path: &Path) -> Result<(Self, bool), ConfigError> {
+        if !path.exists() {
+            let default_cfg = Self::default();
+            default_cfg.save_to_path(path)?;
+            return Ok((default_cfg, true));
+        }
+        let cfg = Self::load_from_path(path)?;
+        Ok((cfg, false))
+    }
+
+    /// Validate and atomically write `config.toml` using a same-directory temporary file + rename.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        let rendered = toml::to_string_pretty(self)
+            .map_err(|e| ConfigError::SerializeFailed(e.to_string()))?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(
+            ".{}.tmp.{nanos}.{seq}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config.toml"),
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, rendered).map_err(|source| ConfigError::WriteFailed {
+            path: tmp_path.display().to_string(),
+            source,
+        })?;
+        if let Err(source) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::WriteFailed {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+        Ok(())
     }
 
     pub fn effective_machine_name(&self) -> String {
@@ -184,64 +277,105 @@ impl AppConfig {
             .unwrap_or_else(|_| "PC".to_string())
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.general.poll_interval_seconds < 30 {
-            bail!("general.poll_interval_seconds 不能小于 30 秒");
+            return Err(ConfigError::Validation(
+                "general.poll_interval_seconds 不能小于 30 秒".to_string(),
+            ));
         }
         if self.general.git_timeout_seconds < 5 {
-            bail!("general.git_timeout_seconds 不能小于 5 秒");
+            return Err(ConfigError::Validation(
+                "general.git_timeout_seconds 不能小于 5 秒".to_string(),
+            ));
         }
-        if self.repos.is_empty() {
-            bail!("至少需要配置一个 [[repos]] 仓库");
+        if self.safety.max_file_size_mb == 0 {
+            return Err(ConfigError::Validation(
+                "safety.max_file_size_mb 必须大于 0".to_string(),
+            ));
+        }
+        if let Some(tpl) = &self.general.commit_message_template
+            && tpl.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "general.commit_message_template 不能为空白字符串（若使用默认模板请省略该字段）"
+                    .to_string(),
+            ));
         }
 
         let mut names = HashSet::new();
         for repo in &self.repos {
-            if repo.name.trim().is_empty() {
-                bail!("仓库 name 不能为空");
-            }
-            if !names.insert(repo.name.clone()) {
-                bail!("存在重复的仓库名称: {}", repo.name);
-            }
-            if repo.remote.trim().is_empty() || repo.branch.trim().is_empty() {
-                bail!("仓库 {} 的 remote 和 branch 不能为空", repo.name);
-            }
-            match repo.strategy {
-                CommitStrategy::Session => {
-                    if repo.idle_commit_minutes == 0 {
-                        bail!("仓库 {} 的 idle_commit_minutes 必须大于 0", repo.name);
-                    }
-                    if repo.max_session_minutes < repo.idle_commit_minutes {
-                        bail!(
-                            "仓库 {} 的 max_session_minutes ({}) 不能小于 idle_commit_minutes ({})",
-                            repo.name,
-                            repo.max_session_minutes,
-                            repo.idle_commit_minutes
-                        );
-                    }
-                }
-                CommitStrategy::Scheduled => {
-                    if repo.schedule_times.is_empty() {
-                        bail!(
-                            "仓库 {} 使用 scheduled 策略时必须配置至少一个 schedule_times（如 \"12:00\"）",
-                            repo.name
-                        );
-                    }
-                    for slot in &repo.schedule_times {
-                        parse_hh_mm(slot).map_err(|msg| {
-                            anyhow!("仓库 {} 的定时时间格式无效 ({}): {}", repo.name, slot, msg)
-                        })?;
-                    }
-                }
-                CommitStrategy::Assist => {
-                    if repo.remind_dirty_minutes == 0 {
-                        bail!("仓库 {} 的 remind_dirty_minutes 必须大于 0", repo.name);
-                    }
-                }
-            }
+            validate_repo(repo, &mut names)?;
         }
         Ok(())
     }
+}
+
+fn validate_repo(repo: &RepoConfig, names: &mut HashSet<String>) -> Result<(), ConfigError> {
+    if repo.name.trim().is_empty() {
+        return Err(ConfigError::Validation("仓库 name 不能为空".to_string()));
+    }
+    if !names.insert(repo.name.clone()) {
+        return Err(ConfigError::Validation(format!(
+            "存在重复的仓库名称: {}",
+            repo.name
+        )));
+    }
+    if repo.remote.trim().is_empty() || repo.branch.trim().is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {} 的 remote 和 branch 不能为空",
+            repo.name
+        )));
+    }
+    if let Some(tpl) = &repo.commit_message_template
+        && tpl.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {} 的 commit_message_template 不能为空白字符串",
+            repo.name
+        )));
+    }
+
+    match repo.strategy {
+        CommitStrategy::Session => {
+            if repo.idle_commit_minutes == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "仓库 {} 的 idle_commit_minutes 必须大于 0",
+                    repo.name
+                )));
+            }
+            if repo.max_session_minutes < repo.idle_commit_minutes {
+                return Err(ConfigError::Validation(format!(
+                    "仓库 {} 的 max_session_minutes ({}) 不能小于 idle_commit_minutes ({})",
+                    repo.name, repo.max_session_minutes, repo.idle_commit_minutes
+                )));
+            }
+        }
+        CommitStrategy::Scheduled => {
+            if repo.schedule_times.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "仓库 {} 使用 scheduled 策略时必须配置至少一个 schedule_times（如 \"12:00\"）",
+                    repo.name
+                )));
+            }
+            for slot in &repo.schedule_times {
+                parse_hh_mm(slot).map_err(|msg| {
+                    ConfigError::Validation(format!(
+                        "仓库 {} 的定时时间格式无效 ({}): {}",
+                        repo.name, slot, msg
+                    ))
+                })?;
+            }
+        }
+        CommitStrategy::Assist => {
+            if repo.remind_dirty_minutes == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "仓库 {} 的 remind_dirty_minutes 必须大于 0",
+                    repo.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_branch_token(input: &str) -> String {
@@ -268,11 +402,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_multi_strategy_config() {
+    fn parses_multi_strategy_config_and_templates() {
         let raw = r#"
 [general]
 poll_interval_seconds = 300
 git_timeout_seconds = 30
+commit_message_template = "sync({{host}}): {{date}} {{summary}}"
+include_commit_body = false
+catch_up_missed_schedule = true
 
 [[repos]]
 name = "notes"
@@ -280,6 +417,7 @@ path = "C:\\Notes"
 strategy = "session"
 idle_commit_minutes = 20
 max_session_minutes = 120
+commit_message_template = "notes({{host}}): {{summary}}"
 
 [[repos]]
 name = "archive"
@@ -296,8 +434,46 @@ remind_dirty_minutes = 45
         let cfg: AppConfig = toml::from_str(raw).expect("valid TOML");
         cfg.validate().expect("valid config");
         assert_eq!(cfg.repos.len(), 3);
-        assert_eq!(cfg.repos[0].strategy, CommitStrategy::Session);
-        assert_eq!(cfg.repos[1].strategy, CommitStrategy::Scheduled);
-        assert_eq!(cfg.repos[2].strategy, CommitStrategy::Assist);
+        assert!(!cfg.general.include_commit_body);
+        assert_eq!(
+            cfg.repos[0].effective_commit_template(&cfg.general),
+            Some("notes({{host}}): {{summary}}")
+        );
+        assert_eq!(
+            cfg.repos[1].effective_commit_template(&cfg.general),
+            Some("sync({{host}}): {{date}} {{summary}}")
+        );
+    }
+
+    #[test]
+    fn allows_empty_repos_and_creates_default_config_atomically() {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!("sync-tool-cfg-test-{nanos}-{seq}"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cfg_path = tmp_dir.join("config.toml");
+
+        let (cfg, created) =
+            AppConfig::load_or_create_default(&cfg_path).expect("auto-create default config");
+        assert!(created);
+        assert!(cfg.repos.is_empty());
+        assert!(cfg_path.exists());
+
+        let (reloaded, created_again) =
+            AppConfig::load_or_create_default(&cfg_path).expect("reload existing config");
+        assert!(!created_again);
+        assert_eq!(reloaded, cfg);
+
+        let mut invalid = cfg;
+        invalid.safety.max_file_size_mb = 0;
+        assert!(matches!(
+            invalid.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

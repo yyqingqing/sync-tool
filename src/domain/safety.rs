@@ -23,7 +23,7 @@ pub fn evaluate_safety(
         });
     }
 
-    let max_bytes = rules.max_file_size_mb * 1024 * 1024;
+    let max_bytes = rules.max_file_size_mb.saturating_mul(1024 * 1024);
     for info in file_sizes {
         if info.bytes > max_bytes {
             let size_mb = format!("{:.1} MB", info.bytes as f64 / (1024.0 * 1024.0));
@@ -48,7 +48,7 @@ pub fn should_ignore_path(path: &Path, repo_root: &Path, patterns: &[String]) ->
                 return true;
             }
             for pat in patterns {
-                if simple_wildcard_match(pat, &name) {
+                if wildcard_match(pat, &name) {
                     return true;
                 }
             }
@@ -57,20 +57,35 @@ pub fn should_ignore_path(path: &Path, repo_root: &Path, patterns: &[String]) ->
     false
 }
 
-fn simple_wildcard_match(pattern: &str, text: &str) -> bool {
-    let pat_lower = pattern.to_ascii_lowercase();
-    let text_lower = text.to_ascii_lowercase();
+/// Case-insensitive `*` wildcard matcher supporting arbitrary prefixes, suffixes, and infixes
+/// (e.g. `*.tmp`, `~$*`, `*backup*`, `pre*suf`).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let txt: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut match_t) = (None, 0usize);
 
-    if pat_lower == text_lower {
-        return true;
+    while t < txt.len() {
+        if p < pat.len() && pat[p] == txt[t] {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_p = Some(p);
+            match_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            match_t += 1;
+            t = match_t;
+        } else {
+            return false;
+        }
     }
-    if let Some(suffix) = pat_lower.strip_prefix('*') {
-        return text_lower.ends_with(suffix);
+
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
     }
-    if let Some(prefix) = pat_lower.strip_suffix('*') {
-        return text_lower.starts_with(prefix);
-    }
-    false
+    p == pat.len()
 }
 
 #[cfg(test)]
@@ -110,12 +125,14 @@ mod tests {
     }
 
     #[test]
-    fn ignores_git_and_temp_files() {
+    fn ignores_git_temp_and_infix_wildcard_files() {
         let root = Path::new("C:\\Notes");
         let patterns = vec![
             ".git".into(),
             "*.tmp".into(),
             "~$*".into(),
+            "*backup*".into(),
+            "draft_*.md".into(),
             "Thumbs.db".into(),
         ];
 
@@ -131,6 +148,16 @@ mod tests {
         ));
         assert!(should_ignore_path(
             Path::new("C:\\Notes\\sub\\save.tmp"),
+            root,
+            &patterns
+        ));
+        assert!(should_ignore_path(
+            Path::new("C:\\Notes\\note_backup_01.md"),
+            root,
+            &patterns
+        ));
+        assert!(should_ignore_path(
+            Path::new("C:\\Notes\\draft_2026.md"),
             root,
             &patterns
         ));
