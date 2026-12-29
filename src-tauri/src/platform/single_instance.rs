@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Result;
 
 #[cfg(windows)]
@@ -65,7 +67,44 @@ mod imp {
 
 pub use imp::SingleInstanceGuard;
 
-/// Acquire the per-user Windows named mutex to prevent duplicate tray instances.
-pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
-    SingleInstanceGuard::acquire("Local\\SyncToolSingleInstanceMutex")
+/// Compute a deterministic 16-hex-char scope suffix for a custom `--config` path so separate
+/// config files can run isolated instances without silently waking the default instance.
+pub fn config_scope_id(config_path: &Path) -> String {
+    let raw = config_path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Acquire the per-user Windows named mutex to prevent duplicate tray instances for the same scope.
+pub fn acquire_single_instance(scope: Option<&str>) -> Result<Option<SingleInstanceGuard>> {
+    let name = match scope {
+        Some(id) => format!("Local\\SyncToolSingleInstanceMutex_{id}"),
+        None => "Local\\SyncToolSingleInstanceMutex".to_string(),
+    };
+    SingleInstanceGuard::acquire(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_id_is_deterministic_and_normalizes_separators() {
+        let a = config_scope_id(Path::new(r"D:\Profiles\Work\config.toml"));
+        let b = config_scope_id(Path::new("d:/profiles/work/config.toml"));
+        let c = config_scope_id(Path::new(r"D:\Profiles\Personal\config.toml"));
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
 }

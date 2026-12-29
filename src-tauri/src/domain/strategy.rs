@@ -119,14 +119,24 @@ fn days_in_month(year: i16, month: i8) -> i8 {
     }
 }
 
-/// Parse an `"HH:MM"` clock string into `(hour, minute)`.
+/// Parse an `"HH:MM"` (or `"H:MM"`) 24-hour clock string into `(hour, minute)`.
 pub fn parse_hh_mm(input: &str) -> Result<(u8, u8), String> {
-    let parts: Vec<&str> = input.trim().split(':').collect();
+    let trimmed = input.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
     if parts.len() != 2 {
         return Err("期望格式为 HH:MM".to_string());
     }
-    let hour: u8 = parts[0].parse().map_err(|_| "小时必须是数字".to_string())?;
-    let minute: u8 = parts[1].parse().map_err(|_| "分钟必须是数字".to_string())?;
+    let (h_str, m_str) = (parts[0], parts[1]);
+    if h_str.is_empty()
+        || h_str.len() > 2
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("期望 24 小时制数字格式 HH:MM（如 09:05）".to_string());
+    }
+    let hour: u8 = h_str.parse().map_err(|_| "小时必须是数字".to_string())?;
+    let minute: u8 = m_str.parse().map_err(|_| "分钟必须是数字".to_string())?;
     if hour > 23 || minute > 59 {
         return Err("时间范围必须在 00:00 到 23:59 之间".to_string());
     }
@@ -493,7 +503,12 @@ mod tests {
     fn validates_hh_mm_parsing() {
         assert!(parse_hh_mm("24:00").is_err());
         assert!(parse_hh_mm("12:60").is_err());
+        assert!(parse_hh_mm("+09:05").is_err());
+        assert!(parse_hh_mm("09:+5").is_err());
+        assert!(parse_hh_mm("9:5").is_err());
+        assert!(parse_hh_mm("009:05").is_err());
         assert_eq!(parse_hh_mm("09:05").unwrap(), (9, 5));
+        assert_eq!(parse_hh_mm("9:05").unwrap(), (9, 5));
     }
 
     #[test]

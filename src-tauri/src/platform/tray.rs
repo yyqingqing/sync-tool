@@ -112,15 +112,17 @@ impl TrayState {
         app: &AppHandle,
         snapshots: &[RepoStatusSnapshot],
     ) -> Result<()> {
-        self.all_paused = are_all_paused(snapshots);
+        let next_all_paused = are_all_paused(snapshots);
         let (menu, pause_item, repo_handles, actions) =
-            build_menu_tree(app, snapshots, self.all_paused)?;
-        if let Ok(mut guard) = self.action_map.lock() {
-            *guard = actions;
-        }
+            build_menu_tree(app, snapshots, next_all_paused)?;
         self.tray_icon
             .set_menu(Some(menu))
             .context("更新托盘菜单失败")?;
+        // Only swap action routing and menu handles after `set_menu` succeeds.
+        if let Ok(mut guard) = self.action_map.lock() {
+            *guard = actions;
+        }
+        self.all_paused = next_all_paused;
         self.pause_item = pause_item;
         self.repo_handles = repo_handles;
         self.refresh(snapshots);
@@ -487,13 +489,25 @@ fn build_repos_submenu(
     Ok(repos_submenu)
 }
 
+fn sanitize_tray_menu_text(input: &str, max_chars: usize) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let mut truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        truncated.push('…');
+    }
+    truncated.replace('&', "&&")
+}
+
 fn format_repo_menu_label(snap: &RepoStatusSnapshot) -> String {
+    let name = sanitize_tray_menu_text(&snap.name, 32);
+    let detail = sanitize_tray_menu_text(&snap.detail, 60);
     format!(
         "[{}] {} · {} ({})",
         snap.status.label(),
-        snap.name,
+        name,
         snap.strategy_label,
-        snap.detail
+        detail
     )
 }
 
@@ -598,4 +612,71 @@ fn build_status_icon(state: TrayVisualState) -> Image<'static> {
     }
 
     Image::new_owned(rgba, SIZE, SIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::model::CommitStrategy;
+
+    fn sample_snap(
+        name: &str,
+        status: RepoStatusKind,
+        paused: bool,
+        detail: &str,
+    ) -> RepoStatusSnapshot {
+        RepoStatusSnapshot {
+            name: name.into(),
+            path: r"D:\Notes".into(),
+            remote: "origin".into(),
+            branch: "main".into(),
+            strategy: CommitStrategy::Session,
+            strategy_label: "停笔打包".into(),
+            status,
+            paused,
+            detail: detail.into(),
+            last_sync_at: None,
+        }
+    }
+
+    #[test]
+    fn tray_menu_label_escapes_ampersands_flattens_newlines_and_truncates() {
+        let long_detail = format!("第一行 & 第二行\r\n\t{}", "超长错误详情".repeat(20));
+        let snap = sample_snap("R&D 笔记", RepoStatusKind::Error, false, &long_detail);
+        let label = format_repo_menu_label(&snap);
+
+        assert!(label.contains("R&&D 笔记"));
+        assert!(!label.contains('\n'));
+        assert!(!label.contains('\r'));
+        assert!(!label.contains('\t'));
+        assert!(label.contains("&&"));
+        assert!(label.contains('…'));
+    }
+
+    #[test]
+    fn tray_visual_state_and_tooltip_prioritize_attention_and_pause() {
+        assert_eq!(aggregate_visual_state(&[], false), TrayVisualState::Synced);
+        assert!(build_tooltip(&[], false).contains("暂无受管仓库"));
+
+        let paused = vec![sample_snap("a", RepoStatusKind::Paused, true, "暂停")];
+        assert!(are_all_paused(&paused));
+        assert_eq!(
+            aggregate_visual_state(&paused, true),
+            TrayVisualState::Paused
+        );
+        assert!(build_tooltip(&paused, true).contains("已暂停"));
+
+        let mixed = vec![
+            sample_snap("ok", RepoStatusKind::Synced, false, "已是最新"),
+            sample_snap("bad", RepoStatusKind::Conflict, false, "冲突"),
+        ];
+        assert_eq!(
+            aggregate_visual_state(&mixed, false),
+            TrayVisualState::Error
+        );
+        assert_eq!(
+            build_tooltip(&mixed, false),
+            "sync-tool: 1/2 个仓库需要关注"
+        );
+    }
 }

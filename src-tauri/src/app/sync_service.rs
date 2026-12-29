@@ -125,11 +125,40 @@ pub fn execute_linear_sync(git: &dyn GitPort, ctx: &SyncContext<'_>) -> SyncOutc
 
     // Step 3: Fetch remote with timeout.
     if let Err(e) = git.fetch(&ctx.repo.remote) {
-        warn!(repo = %ctx.repo.name, error = %e, "fetch 失败或超时，进入离线待补推状态");
+        if is_permanent_remote_error(&e) {
+            error!(repo = %ctx.repo.name, error = %e, "远端拉取失败（疑似鉴权或仓库地址错误）");
+            return SyncOutcome::ok(
+                RepoStatusKind::Error,
+                format!("远端拉取失败: {}", summarize_remote_error(&e)),
+                working_tree_clean,
+                committed,
+            );
+        }
+        let has_unpushed =
+            has_unpushed_local_commits(git, &ctx.repo.remote, &ctx.repo.branch, committed);
+        if has_unpushed {
+            warn!(repo = %ctx.repo.name, error = %e, "fetch 失败或超时，存在本地待推提交，进入离线待补推状态");
+            return SyncOutcome::ok(
+                RepoStatusKind::OfflinePending,
+                "网络不可用或超时，恢复后自动补推",
+                working_tree_clean,
+                committed,
+            );
+        }
+        if working_tree_dirty {
+            warn!(repo = %ctx.repo.name, error = %e, "fetch 失败或超时，工作区保留未提交改动");
+            return SyncOutcome::ok(
+                RepoStatusKind::Dirty,
+                "离线状态，本地有未提交改动（网络恢复后同步）",
+                false,
+                committed,
+            );
+        }
+        warn!(repo = %ctx.repo.name, error = %e, "fetch 失败或超时，本地工作区干净且无待推提交");
         return SyncOutcome::ok(
-            RepoStatusKind::OfflinePending,
-            "网络不可用或超时，恢复后自动补推",
-            working_tree_clean,
+            RepoStatusKind::Synced,
+            "离线（本地工作区干净，恢复后自动拉取远端）",
+            true,
             committed,
         );
     }
@@ -410,6 +439,15 @@ fn handle_untracked_remote_branch(
             }
         }
         Err(e) => {
+            if is_permanent_remote_error(&e) {
+                error!(repo = %ctx.repo.name, error = %e, "首次 push -u 因远端权限/配置错误失败");
+                return SyncOutcome::ok(
+                    RepoStatusKind::Error,
+                    format!("首次推送失败: {}", summarize_remote_error(&e)),
+                    !working_tree_dirty,
+                    committed,
+                );
+            }
             warn!(repo = %ctx.repo.name, error = %e, "首次 push -u 失败，稍后自动重试");
             SyncOutcome::ok(
                 RepoStatusKind::OfflinePending,
@@ -513,6 +551,15 @@ fn push_and_build_outcome(
             }
         }
         Err(e) => {
+            if is_permanent_remote_error(&e) {
+                error!(repo = %repo.name, error = %e, "push 因远端权限/配置错误失败");
+                return SyncOutcome::ok(
+                    RepoStatusKind::Error,
+                    format!("推送失败: {}", summarize_remote_error(&e)),
+                    !working_tree_dirty,
+                    committed,
+                );
+            }
             warn!(repo = %repo.name, error = %e, "push 失败，留待下次巡检补推");
             SyncOutcome::ok(
                 RepoStatusKind::OfflinePending,
@@ -559,5 +606,71 @@ fn handle_conflict(
             true,
             committed,
         ),
+    }
+}
+
+fn has_unpushed_local_commits(
+    git: &dyn GitPort,
+    remote: &str,
+    branch: &str,
+    committed: bool,
+) -> bool {
+    if committed {
+        return true;
+    }
+    if !git.has_local_commits().unwrap_or(false) {
+        return false;
+    }
+    match git.remote_branch_exists(remote, branch) {
+        Ok(false) => true,
+        Ok(true) => git
+            .divergence(remote, branch)
+            .is_ok_and(|div| div.ahead > 0),
+        Err(_) => false,
+    }
+}
+
+fn is_permanent_remote_error(err: &GitError) -> bool {
+    match err {
+        GitError::Timeout { .. } => false,
+        GitError::NotFound(_) | GitError::SpawnFailed(_) => true,
+        GitError::CommandFailed { stderr, .. } => {
+            let lower = stderr.to_ascii_lowercase();
+            [
+                "authentication failed",
+                "could not read username",
+                "could not read password",
+                "permission denied (publickey)",
+                "host key verification failed",
+                "invalid username or token",
+                "support for password authentication was removed",
+                "returned error: 401",
+                "returned error: 403",
+                "returned error: 404",
+                "repository not found",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        }
+    }
+}
+
+fn summarize_remote_error(err: &GitError) -> String {
+    let raw = match err {
+        GitError::CommandFailed { stderr, .. } if !stderr.trim().is_empty() => stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("请检查凭据或远端仓库权限")
+            .to_string(),
+        other => other.to_string(),
+    };
+    const MAX_CHARS: usize = 160;
+    let mut chars = raw.chars();
+    let truncated: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
     }
 }

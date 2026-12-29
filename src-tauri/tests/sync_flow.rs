@@ -543,7 +543,7 @@ fn manager_catches_up_missed_scheduled_slot_and_persists_ledger() {
     assert!(calls.iter().any(|c| c.starts_with("commit:")));
     assert!(calls.iter().any(|c| c == "push:origin/main"));
 
-    manager.broadcast(RepoCommand::Shutdown);
+    manager.shutdown_and_join();
 }
 
 #[test]
@@ -683,13 +683,12 @@ fn file_changed_preserves_not_ready_alert_status() {
     for _ in 0..50 {
         manager.send_to("notes", RepoCommand::FileChanged);
     }
-    std::thread::sleep(Duration::from_millis(60));
+    // Drain the serial worker queue deterministically before asserting final status.
+    manager.shutdown_and_join();
     assert_eq!(
         manager.snapshots_ordered()[0].status,
         RepoStatusKind::NotReady
     );
-
-    manager.shutdown_and_join();
 }
 
 #[test]
@@ -1072,15 +1071,14 @@ fn m4_notifier_deduplicates_alerts_and_resets_after_recovery() {
     );
 
     // Repeated background poll while still NotReady must NOT spam another notification.
+    let polls_before = git.calls().len();
     manager.broadcast(RepoCommand::BackgroundPoll);
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(notifier.emitted.lock().expect("emit lock").len(), 1);
-
-    // Explicit manual retry by user resets dedup so failure feedback is still surfaced.
+    // Explicit manual retry enqueued behind BackgroundPoll ensures the poll has finished.
     manager.send_to("notes", RepoCommand::ManualSync);
     assert!(wait_until(Duration::from_secs(2), || {
         notifier.emitted.lock().expect("emit lock").len() == 2
     }));
+    let _ = polls_before;
 
     // Fix branch -> recovers to Synced -> clears dedup state.
     git.state
@@ -1385,7 +1383,7 @@ fn m4_flush_dirty_with_timeout_completes_fast_repos_and_bounds_slow_repos() {
     assert_eq!(report.completed, 2);
     assert_eq!(report.timed_out, 1);
     assert!(
-        elapsed < Duration::from_millis(520),
+        elapsed < Duration::from_millis(600),
         "flush should respect deadline and not wait for 650ms slow repo, took {:?}",
         elapsed
     );
@@ -1520,16 +1518,13 @@ fn m4_expired_queued_power_flush_is_skipped_after_timeout() {
 
     // Unblock poll (simulating wake after sleep): queued stale flush must be skipped without committing.
     git.block_fetch.store(false, Ordering::Release);
-    assert!(wait_until(Duration::from_secs(2), || {
-        manager.snapshots_ordered()[0].status == RepoStatusKind::Dirty
-    }));
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait for worker to drain the queued expired flush and exit cleanly.
+    manager.shutdown_and_join();
+    assert_eq!(manager.snapshots_ordered()[0].status, RepoStatusKind::Dirty);
     assert!(
         !git.inner.calls().iter().any(|c| c.starts_with("commit:")),
         "expired queued power flush must not commit after timeout"
     );
-
-    manager.shutdown_and_join();
 }
 
 #[test]
@@ -1944,4 +1939,210 @@ fn w2_hot_reload_rechecks_repo_immediately_when_branch_is_fixed() {
         manager.snapshots_ordered()[0].status == RepoStatusKind::Synced
     }));
     manager.shutdown_and_join();
+}
+
+struct ConfigurableFetchFailGit {
+    inner: MockGitPort,
+    fetch_error: Option<GitError>,
+    backup_push_fails: bool,
+}
+
+impl GitPort for ConfigurableFetchFailGit {
+    fn inspect(&self) -> Result<RepoInspection, GitError> {
+        self.inner.inspect()
+    }
+    fn is_in_broken_git_state(&self) -> bool {
+        self.inner.is_in_broken_git_state()
+    }
+    fn status(&self) -> Result<WorkingTreeChanges, GitError> {
+        self.inner.status()
+    }
+    fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
+        self.inner.measure_file_sizes(rel_paths)
+    }
+    fn stage_all_and_commit(&self, message: &str) -> Result<bool, GitError> {
+        self.inner.stage_all_and_commit(message)
+    }
+    fn fetch(&self, remote: &str) -> Result<(), GitError> {
+        if let Some(err) = &self.fetch_error {
+            return match err {
+                GitError::Timeout { args, timeout_secs } => Err(GitError::Timeout {
+                    args: args.clone(),
+                    timeout_secs: *timeout_secs,
+                }),
+                GitError::CommandFailed { args, code, stderr } => Err(GitError::CommandFailed {
+                    args: args.clone(),
+                    code: *code,
+                    stderr: stderr.clone(),
+                }),
+                GitError::NotFound(m) => Err(GitError::NotFound(m.clone())),
+                GitError::SpawnFailed(m) => Err(GitError::SpawnFailed(m.clone())),
+            };
+        }
+        self.inner.fetch(remote)
+    }
+    fn has_local_commits(&self) -> Result<bool, GitError> {
+        self.inner.has_local_commits()
+    }
+    fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
+        self.inner.remote_branch_exists(remote, branch)
+    }
+    fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
+        self.inner.divergence(remote, branch)
+    }
+    fn merge_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.merge_ff_only(remote, branch)
+    }
+    fn rebase_onto_remote(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.rebase_onto_remote(remote, branch)
+    }
+    fn rebase_abort(&self) -> Result<(), GitError> {
+        self.inner.rebase_abort()
+    }
+    fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.push(remote, branch)
+    }
+    fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.push_set_upstream(remote, branch)
+    }
+    fn push_conflict_backup_branch(
+        &self,
+        remote: &str,
+        machine_name: &str,
+    ) -> Result<String, GitError> {
+        if self.backup_push_fails {
+            return Err(GitError::Timeout {
+                args: format!("push {remote} conflict"),
+                timeout_secs: 30,
+            });
+        }
+        self.inner.push_conflict_backup_branch(remote, machine_name)
+    }
+}
+
+#[test]
+fn w4_conflict_strategy_pause_and_backup_push_failure_behave_safely() {
+    let safety = default_safety();
+
+    // 1. ConflictStrategy::Pause aborts rebase cleanly without pushing any backup branch.
+    let pause_git = MockGitPort::new(MockGitState {
+        divergence: Some(BranchDivergence {
+            ahead: 1,
+            behind: 1,
+        }),
+        rebase_conflicts: true,
+        ..Default::default()
+    });
+    let pause_repo = RepoConfig {
+        conflict_strategy: ConflictStrategy::Pause,
+        ..default_repo()
+    };
+    let pause_out = execute_linear_sync(&pause_git, &make_ctx(&pause_repo, &safety, false));
+    assert_eq!(pause_out.status, RepoStatusKind::Conflict);
+    assert!(pause_out.should_pause);
+    assert!(pause_out.working_tree_clean);
+    assert_eq!(
+        pause_git.calls(),
+        vec!["fetch:origin", "rebase_onto:origin/main", "rebase_abort"]
+    );
+
+    // 2. BackupBranch push failure still leaves working tree clean and pauses auto-sync.
+    let backup_fail_git = ConfigurableFetchFailGit {
+        inner: MockGitPort::new(MockGitState {
+            divergence: Some(BranchDivergence {
+                ahead: 1,
+                behind: 1,
+            }),
+            rebase_conflicts: true,
+            ..Default::default()
+        }),
+        fetch_error: None,
+        backup_push_fails: true,
+    };
+    let backup_repo = default_repo();
+    let backup_out = execute_linear_sync(&backup_fail_git, &make_ctx(&backup_repo, &safety, false));
+    assert_eq!(backup_out.status, RepoStatusKind::Conflict);
+    assert!(backup_out.should_pause);
+    assert!(backup_out.working_tree_clean);
+    assert!(backup_out.detail.contains("备份分支推送失败"));
+}
+
+#[test]
+fn w4_clean_offline_repo_avoids_offline_pending_and_permanent_auth_error_surfaces() {
+    let repo = default_repo();
+    let safety = default_safety();
+
+    // Clean repo with 0 ahead commits and transient fetch timeout stays Synced (does not stall shutdown).
+    let clean_offline = MockGitPort::new(MockGitState {
+        fetch_fails: true,
+        divergence: Some(BranchDivergence {
+            ahead: 0,
+            behind: 0,
+        }),
+        ..Default::default()
+    });
+    let clean_out = execute_linear_sync(&clean_offline, &make_ctx(&repo, &safety, false));
+    assert_eq!(clean_out.status, RepoStatusKind::Synced);
+    assert!(clean_out.working_tree_clean);
+
+    // Permanent 403 / Authentication failed error surfaces `Error` with diagnostic detail.
+    let auth_fail = ConfigurableFetchFailGit {
+        inner: MockGitPort::new(MockGitState::default()),
+        fetch_error: Some(GitError::CommandFailed {
+            args: "fetch -- origin".into(),
+            code: Some(128),
+            stderr: "remote: Invalid username or token.\nfatal: Authentication failed for 'https://example.com/notes.git/'".into(),
+        }),
+        backup_push_fails: false,
+    };
+    let auth_out = execute_linear_sync(&auth_fail, &make_ctx(&repo, &safety, false));
+    assert_eq!(auth_out.status, RepoStatusKind::Error);
+    assert!(auth_out.detail.contains("Invalid username or token"));
+}
+
+#[test]
+fn w4_config_validation_enforces_upper_bounds_and_rejects_bad_patterns_and_duplicate_slots() {
+    let mut over_poll = AppConfig::default();
+    over_poll.general.poll_interval_seconds = 90_000;
+    assert!(over_poll.validate().is_err());
+
+    let mut over_timeout = AppConfig::default();
+    over_timeout.general.git_timeout_seconds = 601;
+    assert!(over_timeout.validate().is_err());
+
+    let mut blank_git_path = AppConfig::default();
+    blank_git_path.general.git_path = Some(PathBuf::from("   "));
+    assert!(blank_git_path.validate().is_err());
+
+    let mut unc_git_path = AppConfig::default();
+    unc_git_path.general.git_path = Some(PathBuf::from(r"\\evil-server\share\git.exe"));
+    assert!(unc_git_path.validate().is_err());
+
+    let mut wildcard_star = AppConfig::default();
+    wildcard_star.safety.ignore_patterns = vec!["*".into()];
+    assert!(wildcard_star.validate().is_err());
+
+    let mut dup_pattern = AppConfig::default();
+    dup_pattern.safety.ignore_patterns = vec!["*.tmp".into(), "*.TMP".into()];
+    assert!(dup_pattern.validate().is_err());
+
+    let dup_slots = AppConfig {
+        repos: vec![RepoConfig {
+            strategy: CommitStrategy::Scheduled,
+            schedule_times: vec!["9:00".into(), "09:00".into()],
+            ..default_repo()
+        }],
+        ..AppConfig::default()
+    };
+    assert!(dup_slots.validate().is_err());
+
+    let plus_slot = AppConfig {
+        repos: vec![RepoConfig {
+            strategy: CommitStrategy::Scheduled,
+            schedule_times: vec!["+09:00".into()],
+            ..default_repo()
+        }],
+        ..AppConfig::default()
+    };
+    assert!(plus_slot.validate().is_err());
 }

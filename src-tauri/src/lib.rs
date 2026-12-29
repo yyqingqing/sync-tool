@@ -21,7 +21,15 @@ use crate::platform::win_events;
 
 /// Application assembly root invoked by `main.rs`.
 pub fn run() -> Result<()> {
-    let cli = CliArgs::parse();
+    let cli = match CliArgs::try_parse() {
+        Ok(args) => args,
+        Err(msg) => {
+            win_events::attach_parent_console();
+            eprintln!("命令行参数错误: {msg}");
+            win_events::show_fatal_error_dialog("sync-tool 启动参数错误", &msg);
+            anyhow::bail!(msg);
+        }
+    };
     let custom_config = cli.config_path.is_some();
     let config_path = match cli.config_path {
         Some(p) => resolve_absolute_path(p)?,
@@ -29,42 +37,36 @@ pub fn run() -> Result<()> {
     };
 
     if cli.check_config_only {
-        let (config, created) = AppConfig::load_or_create_default(&config_path)?;
-        if created {
-            println!("已自动生成默认配置文件: {}", config_path.display());
-        }
-        if config.repos.is_empty() {
-            println!(
-                "配置校验通过: {}（当前共有 0 个受管仓库，可编辑配置或在管理面板中添加）",
-                config_path.display()
-            );
-        } else {
-            println!(
-                "配置校验通过: {}（共 {} 个仓库）",
-                config_path.display(),
-                config.repos.len()
-            );
-        }
-        return Ok(());
+        win_events::attach_parent_console();
+        return run_check_config(&config_path);
     }
 
-    let _instance_guard = match single_instance::acquire_single_instance()? {
+    let instance_scope = custom_config.then(|| single_instance::config_scope_id(&config_path));
+    let _instance_guard = match single_instance::acquire_single_instance(instance_scope.as_deref())?
+    {
         Some(guard) => guard,
         None => {
             if !cli.minimized {
-                let _ = win_events::signal_existing_instance_show_main();
+                let _ = win_events::signal_existing_instance_show_main(instance_scope.as_deref());
             }
             return Ok(());
         }
     };
 
     let log_dir = AppConfig::default_log_dir()?;
-    let (_log_guard, log_ring) = logging::init_logging(&log_dir)?;
+    let (log_guard, log_ring) = logging::init_logging(&log_dir)?;
 
     let (config, created) = match AppConfig::load_or_create_default(&config_path) {
         Ok(pair) => pair,
         Err(err) => {
             error!(config = %config_path.display(), error = %err, "加载配置文件失败");
+            if !cli.minimized {
+                win_events::show_fatal_error_dialog(
+                    "sync-tool 配置加载失败",
+                    &format!("配置文件 {}\n\n{err}", config_path.display()),
+                );
+            }
+            drop(log_guard);
             return Err(err.into());
         }
     };
@@ -100,7 +102,9 @@ pub fn run() -> Result<()> {
         state_path,
         log_dir,
         config,
+        log_guard,
         log_ring,
+        instance_scope,
         minimized: cli.minimized,
         allow_exit: Arc::clone(&allow_exit),
     };
@@ -138,6 +142,19 @@ pub fn run() -> Result<()> {
         handle_run_event(&event, &allow_exit);
     });
 
+    Ok(())
+}
+
+fn run_check_config(config_path: &std::path::Path) -> Result<()> {
+    let (config, created) = AppConfig::load_or_create_default(config_path)?;
+    if created {
+        println!("已自动生成默认配置文件: {}", config_path.display());
+    }
+    println!(
+        "配置校验通过: {}（共 {} 个受管仓库）",
+        config_path.display(),
+        config.repos.len()
+    );
     Ok(())
 }
 

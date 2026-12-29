@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use tauri::{App, Manager};
 use tracing::{info, warn};
+use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::app::config::AppConfig;
 use crate::app::manager::{GitFactory, ManagerPorts, RepoCommand, RepoManager};
@@ -26,7 +27,9 @@ pub struct BootContext {
     pub state_path: PathBuf,
     pub log_dir: PathBuf,
     pub config: AppConfig,
+    pub log_guard: WorkerGuard,
     pub log_ring: LogRingBuffer,
+    pub instance_scope: Option<String>,
     pub minimized: bool,
     pub allow_exit: Arc<AtomicBool>,
 }
@@ -106,7 +109,8 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
         }),
     };
 
-    let (mut win_events_handle, sys_event_rx) = win_events::spawn_system_event_loop(power_hooks)?;
+    let (mut win_events_handle, sys_event_rx) =
+        win_events::spawn_system_event_loop(ctx.instance_scope, power_hooks)?;
     let app_for_show = app_handle.clone();
     let bridge_handle = win_events::spawn_lifecycle_bridge(
         sys_event_rx,
@@ -133,6 +137,7 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
         manager,
         watchers: Mutex::new(Some(watchers)),
         log_ring: ctx.log_ring,
+        log_guard: Mutex::new(Some(ctx.log_guard)),
         notifier,
         tray: Mutex::new(tray),
         config_op_lock: Mutex::new(()),

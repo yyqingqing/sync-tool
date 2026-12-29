@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::fmt as tracing_fmt;
@@ -18,6 +19,8 @@ use crate::domain::model::LogEntry;
 use crate::domain::strategy::ClockSnapshot;
 
 const MAX_RECENT_LOGS: usize = 500;
+const MAX_LOG_FILES: usize = 14;
+const MAX_LOG_ENTRY_BYTES: usize = 4096;
 
 /// Thread-safe bounded ring buffer retaining recent structured logs for live UI inspection.
 #[derive(Debug, Clone)]
@@ -104,20 +107,36 @@ impl<S: Subscriber> Layer<S> for RingBufferLayer {
             timestamp: ClockSnapshot::current().timestamp_string(),
             level: meta.level().to_string(),
             target: meta.target().to_string(),
-            message: formatted,
+            message: truncate_head_utf8(&formatted, MAX_LOG_ENTRY_BYTES),
         });
     }
 }
 
-/// Initialize daily rolling file logging outside all managed Git repositories,
-/// together with a bounded in-memory ring buffer for live log viewing.
+fn truncate_head_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} ...[truncated]", &input[..end])
+}
+
+/// Initialize daily rolling file logging outside all managed Git repositories (retaining up to 14
+/// daily log files), together with a bounded in-memory ring buffer for live log viewing.
 pub fn init_logging(log_dir: &Path) -> Result<(WorkerGuard, LogRingBuffer), InfraError> {
     fs::create_dir_all(log_dir).map_err(|source| InfraError::LogDirCreate {
         path: log_dir.display().to_string(),
         source,
     })?;
 
-    let file_appender = tracing_appender::rolling::daily(log_dir, "sync-tool.log");
+    let file_appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("sync-tool.log")
+        .max_log_files(MAX_LOG_FILES)
+        .build(log_dir)
+        .map_err(|e| InfraError::LogInit(format!("初始化滚动日志文件失败: {e}")))?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let env_filter = EnvFilter::try_from_default_env()
@@ -177,5 +196,14 @@ mod tests {
         assert_eq!(recent.len(), 3);
         assert_eq!(recent[0].message, "msg-3");
         assert_eq!(recent[2].message, "msg-5");
+    }
+
+    #[test]
+    fn truncates_oversized_utf8_log_messages_cleanly() {
+        let chinese = "中文日志内容".repeat(500);
+        let truncated = truncate_head_utf8(&chinese, 64);
+        assert!(truncated.ends_with(" ...[truncated]"));
+        assert!(truncated.len() <= 64 + " ...[truncated]".len());
+        assert_eq!(truncate_head_utf8("短消息", 64), "短消息");
     }
 }

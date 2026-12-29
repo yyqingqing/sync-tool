@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tracing::{error, info};
+use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::app::config::{AppConfig, GeneralConfig};
 use crate::app::manager::{RepoCommand, RepoManager, SchedulerHandle};
 use crate::domain::error::ConfigError;
 use crate::domain::model::{LogEntry, RepoInspection, RepoStatusSnapshot};
 use crate::domain::ports::UiWakePort;
+use crate::domain::safety::is_unc_path;
 use crate::infra::git_cli::GitCliAdapter;
 use crate::infra::logging::LogRingBuffer;
 use crate::infra::watcher::RepoWatchers;
@@ -90,6 +92,7 @@ pub struct AppState {
     pub manager: Arc<RepoManager>,
     pub watchers: Mutex<Option<RepoWatchers>>,
     pub log_ring: LogRingBuffer,
+    pub log_guard: Mutex<Option<WorkerGuard>>,
     pub notifier: Arc<TauriNotifier>,
     pub tray: Mutex<TrayState>,
     pub config_op_lock: Mutex<()>,
@@ -158,10 +161,22 @@ impl AppState {
         app: &AppHandle,
         new_cfg: AppConfig,
     ) -> Result<AppConfig, ApiError> {
+        if self.is_shutting_down() {
+            return Err(ApiError::new(
+                "SHUTTING_DOWN",
+                "应用正在退出，已取消保存配置",
+            ));
+        }
         let _guard = self
             .config_op_lock
             .lock()
             .map_err(|_| ApiError::new("INTERNAL_ERROR", "配置操作锁状态异常"))?;
+        if self.is_shutting_down() {
+            return Err(ApiError::new(
+                "SHUTTING_DOWN",
+                "应用正在退出，已取消保存配置",
+            ));
+        }
 
         new_cfg
             .save_to_path(&self.config_path)
@@ -172,10 +187,22 @@ impl AppState {
     }
 
     pub fn reload_config_from_disk_blocking(&self, app: &AppHandle) -> Result<AppConfig, ApiError> {
+        if self.is_shutting_down() {
+            return Err(ApiError::new(
+                "SHUTTING_DOWN",
+                "应用正在退出，已取消重载配置",
+            ));
+        }
         let _guard = self
             .config_op_lock
             .lock()
             .map_err(|_| ApiError::new("INTERNAL_ERROR", "配置操作锁状态异常"))?;
+        if self.is_shutting_down() {
+            return Err(ApiError::new(
+                "SHUTTING_DOWN",
+                "应用正在退出，已取消重载配置",
+            ));
+        }
 
         let new_cfg =
             AppConfig::load_from_path(&self.config_path).map_err(ApiError::from_config_error)?;
@@ -208,13 +235,15 @@ impl AppState {
 
         let snapshots = self.manager.snapshots_ordered();
         let app_for_tray = app.clone();
-        let snaps_for_tray = snapshots.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(st) = app_for_tray.try_state::<AppState>()
+                && !st.is_shutting_down()
                 && let Ok(mut tray) = st.tray.lock()
-                && let Err(err) = tray.rebuild_menu(&app_for_tray, &snaps_for_tray)
             {
-                error!(error = %err, "重建托盘菜单失败");
+                let fresh_snaps = st.manager.snapshots_ordered();
+                if let Err(err) = tray.rebuild_menu(&app_for_tray, &fresh_snaps) {
+                    error!(error = %err, "重建托盘菜单失败");
+                }
             }
         });
 
@@ -268,13 +297,18 @@ impl AppState {
                 }
                 state.allow_exit.store(true, Ordering::Release);
                 info!("sync-tool 已安全退出");
+                // Explicitly drop the non-blocking log worker guard before `app.exit(0)` so final
+                // shutdown entries flush to disk cleanly.
+                if let Ok(mut guard) = state.log_guard.lock() {
+                    let _ = guard.take();
+                }
                 app.exit(0);
             });
     }
 
     /// Bounded synchronous cleanup executed on Windows `WM_ENDSESSION` (`wparam != 0`) from the
     /// Win32 lifecycle thread: stops watchers & scheduler, drains in-flight repo workers up to
-    /// 1.5s without self-joining the lifecycle thread, then exits Tauri cleanly.
+    /// 1.5s without self-joining the lifecycle thread, flushes logs, then exits Tauri cleanly.
     pub fn perform_session_end_cleanup(&self, app: &AppHandle) {
         self.allow_exit.store(true, Ordering::Release);
         if self.shutting_down.swap(true, Ordering::AcqRel) {
@@ -294,6 +328,9 @@ impl AppState {
         self.manager
             .shutdown_with_timeout(Duration::from_millis(1500));
         info!("已响应 Windows 会话结束并完成限时资源回收");
+        if let Ok(mut guard) = self.log_guard.lock() {
+            let _ = guard.take();
+        }
         app.exit(0);
     }
 }
@@ -355,6 +392,9 @@ impl UiWakePort for TauriUiWake {
                 let Some(state) = app.try_state::<AppState>() else {
                     return;
                 };
+                if state.is_shutting_down() {
+                    return;
+                }
                 let snapshots = state.manager.snapshots_ordered();
                 state.refresh_tray(&snapshots);
                 if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
@@ -409,6 +449,13 @@ pub async fn inspect_repo_path(app: AppHandle, path: String) -> Result<RepoInspe
     if trimmed.is_empty() {
         return Err(ApiError::new("INVALID_PATH", "请先输入或选择本地仓库目录"));
     }
+    let candidate = PathBuf::from(&trimmed);
+    if is_unc_path(&candidate) {
+        return Err(ApiError::new(
+            "INVALID_PATH",
+            "暂不支持探测网络共享（UNC）路径，请选择本地磁盘目录",
+        ));
+    }
 
     let (timeout, git_path) = {
         let state = app.state::<AppState>();
@@ -424,7 +471,7 @@ pub async fn inspect_repo_path(app: AppHandle, path: String) -> Result<RepoInspe
     };
 
     tauri::async_runtime::spawn_blocking(move || {
-        GitCliAdapter::inspect_path(PathBuf::from(trimmed), timeout, git_path)
+        GitCliAdapter::inspect_path(candidate, timeout, git_path)
             .map_err(|err| ApiError::new("GIT_INSPECT_FAILED", err.to_string()))
     })
     .await

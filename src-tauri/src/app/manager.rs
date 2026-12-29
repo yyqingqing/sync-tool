@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,13 @@ struct ManagedWorker {
     config: RepoConfig,
     tx: Sender<RepoCommand>,
     pending_dirty: Arc<AtomicBool>,
+    pending_poll: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+struct FileChangeRoute {
+    tx: Sender<RepoCommand>,
+    pending_dirty: Arc<AtomicBool>,
 }
 
 struct ManagerState {
@@ -104,6 +110,7 @@ struct ManagerState {
 /// supporting graceful incremental hot-reload and cross-restart ledger persistence.
 pub struct RepoManager {
     state: Mutex<ManagerState>,
+    file_change_routes: RwLock<HashMap<String, FileChangeRoute>>,
     snapshots: Arc<Mutex<HashMap<String, RepoStatusSnapshot>>>,
     ledger: Arc<Mutex<AppStateLedger>>,
     state_store: Arc<dyn StateStorePort>,
@@ -176,6 +183,7 @@ impl RepoManager {
                 safety_rules: config.safety.to_rules(),
                 machine_name: config.effective_machine_name(),
             }),
+            file_change_routes: RwLock::new(HashMap::new()),
             snapshots,
             ledger,
             state_store: ports.state_store,
@@ -202,6 +210,15 @@ impl RepoManager {
                 startup_clock,
             );
             st.repo_order.push(repo.name.clone());
+            if let Ok(mut routes) = self.file_change_routes.write() {
+                routes.insert(
+                    repo.name.clone(),
+                    FileChangeRoute {
+                        tx: worker.tx.clone(),
+                        pending_dirty: Arc::clone(&worker.pending_dirty),
+                    },
+                );
+            }
             st.workers.insert(repo.name.clone(), worker);
         }
     }
@@ -253,6 +270,7 @@ impl RepoManager {
 
         let (tx, rx) = unbounded::<RepoCommand>();
         let pending_dirty = Arc::new(AtomicBool::new(false));
+        let pending_poll = Arc::new(AtomicBool::new(false));
         let worker = RepoWorker {
             repo: repo.clone(),
             general: general.clone(),
@@ -264,6 +282,7 @@ impl RepoManager {
             paused: persisted.paused,
             pause_reason: persisted.pause_reason,
             pending_dirty: Arc::clone(&pending_dirty),
+            pending_poll: Arc::clone(&pending_poll),
             snapshots: Arc::clone(&self.snapshots),
             ledger: Arc::clone(&self.ledger),
             state_store: Arc::clone(&self.state_store),
@@ -293,6 +312,7 @@ impl RepoManager {
             config: repo.clone(),
             tx,
             pending_dirty,
+            pending_poll,
             handle,
         }
     }
@@ -341,6 +361,9 @@ impl RepoManager {
 
         let mut removed_handles = Vec::new();
         for name in &removed_names {
+            if let Ok(mut routes) = self.file_change_routes.write() {
+                routes.remove(name);
+            }
             if let Some(mut worker) = st.workers.remove(name) {
                 let _ = worker.tx.send(RepoCommand::Shutdown);
                 if let Some(handle) = worker.handle.take() {
@@ -394,6 +417,15 @@ impl RepoManager {
             } else {
                 let worker =
                     self.spawn_worker(repo, &new_general, &new_safety, &new_machine, clock);
+                if let Ok(mut routes) = self.file_change_routes.write() {
+                    routes.insert(
+                        repo.name.clone(),
+                        FileChangeRoute {
+                            tx: worker.tx.clone(),
+                            pending_dirty: Arc::clone(&worker.pending_dirty),
+                        },
+                    );
+                }
                 st.workers.insert(repo.name.clone(), worker);
             }
         }
@@ -420,12 +452,24 @@ impl RepoManager {
     }
 
     pub fn send_to(&self, repo_name: &str, cmd: RepoCommand) {
+        if matches!(cmd, RepoCommand::FileChanged) {
+            if let Ok(routes) = self.file_change_routes.read()
+                && let Some(route) = routes.get(repo_name)
+                && route
+                    .pending_dirty
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _ = route.tx.send(RepoCommand::FileChanged);
+            }
+            return;
+        }
         if let Ok(st) = self.state.lock()
             && let Some(worker) = st.workers.get(repo_name)
         {
-            if matches!(cmd, RepoCommand::FileChanged)
+            if matches!(cmd, RepoCommand::BackgroundPoll)
                 && worker
-                    .pending_dirty
+                    .pending_poll
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
             {
@@ -442,6 +486,14 @@ impl RepoManager {
     pub fn broadcast(&self, cmd: RepoCommand) {
         if let Ok(st) = self.state.lock() {
             for worker in st.workers.values() {
+                if matches!(cmd, RepoCommand::BackgroundPoll)
+                    && worker
+                        .pending_poll
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    continue;
+                }
                 let _ = worker.tx.send(cmd.clone());
             }
         }
@@ -561,6 +613,9 @@ impl RepoManager {
     }
 
     fn send_shutdown_to_all(&self) -> Vec<JoinHandle<()>> {
+        if let Ok(mut routes) = self.file_change_routes.write() {
+            routes.clear();
+        }
         let Ok(mut st) = self.state.lock() else {
             return Vec::new();
         };
@@ -631,6 +686,7 @@ struct RepoWorker {
     paused: bool,
     pause_reason: Option<String>,
     pending_dirty: Arc<AtomicBool>,
+    pending_poll: Arc<AtomicBool>,
     snapshots: Arc<Mutex<HashMap<String, RepoStatusSnapshot>>>,
     ledger: Arc<Mutex<AppStateLedger>>,
     state_store: Arc<dyn StateStorePort>,
@@ -674,6 +730,7 @@ impl RepoWorker {
                 RepoCommand::FileChanged => self.handle_file_changed(),
                 RepoCommand::StrategyTick(clock) => self.handle_strategy_tick(clock),
                 RepoCommand::BackgroundPoll => {
+                    self.pending_poll.store(false, Ordering::Release);
                     if !self.paused {
                         let _ = self.run_sync(false, ClockSnapshot::current(), false);
                     }

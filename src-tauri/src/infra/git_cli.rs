@@ -18,6 +18,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Cap captured stdout/stderr per `git` invocation to guard against unbounded memory growth.
 const MAX_GIT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+/// Cap stored stderr in `GitError::CommandFailed` to prevent multi-MB text entering logs/UI/tray.
+const MAX_GIT_STDERR_BYTES: usize = 4096;
 
 /// Bounded wait when reclaiming stdout/stderr reader threads after killing a timed-out `git.exe`.
 const TIMEOUT_READER_RECLAIM_WAIT: Duration = Duration::from_millis(500);
@@ -182,7 +184,7 @@ impl GitCliAdapter {
             return Err(GitError::CommandFailed {
                 args: args_joined,
                 code: status.code(),
-                stderr: stderr.trim().to_string(),
+                stderr: truncate_tail_utf8(stderr.trim(), MAX_GIT_STDERR_BYTES),
             });
         }
         if stdout_truncated {
@@ -349,27 +351,33 @@ impl GitPort for GitCliAdapter {
                         (Some(branch), false)
                     }
                 }
-                Err(_) => {
-                    let has_head = self
-                        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])
-                        .is_ok();
+                Err(GitError::CommandFailed { .. }) => {
+                    let has_head = match self.run(&["rev-parse", "--verify", "--quiet", "HEAD"]) {
+                        Ok(_) => true,
+                        Err(GitError::CommandFailed { .. }) => false,
+                        Err(e) => return Err(e),
+                    };
                     (None, has_head)
                 }
+                Err(e) => return Err(e),
             };
 
-        let remotes = self
-            .run(&["remote"])
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
+        let remotes = match self.run(&["remote"]) {
+            Ok(out) => out
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect(),
+            Err(GitError::CommandFailed { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
 
         let (has_user_name, has_user_email) =
             match self.run(&["config", "--get-regexp", "^user\\.(name|email)$"]) {
                 Ok(out) => parse_git_identity_output(&out),
-                Err(_) => (false, false),
+                Err(GitError::CommandFailed { .. }) => (false, false),
+                Err(e) => return Err(e),
             };
 
         Ok(RepoInspection {
@@ -530,11 +538,30 @@ impl GitPort for GitCliAdapter {
             now.minute(),
             now.second()
         );
-        let backup_branch = format!("conflict/{machine_name}-{stamp}");
+        let short_sha = self
+            .run(&["rev-parse", "--short=7", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let backup_branch = match short_sha {
+            Some(sha) => format!("conflict/{machine_name}-{stamp}-{sha}"),
+            None => format!("conflict/{machine_name}-{stamp}"),
+        };
         let refspec = format!("HEAD:refs/heads/{backup_branch}");
         self.run(&["push", "--", remote, &refspec])?;
         Ok(backup_branch)
     }
+}
+
+fn truncate_tail_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut start = input.len().saturating_sub(max_bytes);
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...[stderr truncated]\n{}", &input[start..])
 }
 
 fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
@@ -678,5 +705,15 @@ mod tests {
         assert!(changes.added.is_empty());
         assert!(changes.modified.is_empty());
         assert!(changes.deleted.is_empty());
+    }
+
+    #[test]
+    fn truncates_tail_of_oversized_utf8_stderr_preserving_boundaries() {
+        let huge = format!("{}尾部错误原因：权限不足", "冗余输出行\n".repeat(400));
+        let truncated = truncate_tail_utf8(&huge, 128);
+        assert!(truncated.starts_with("...[stderr truncated]\n"));
+        assert!(truncated.ends_with("尾部错误原因：权限不足"));
+        assert!(truncated.len() <= 128 + "...[stderr truncated]\n".len());
+        assert_eq!(truncate_tail_utf8("short err", 128), "short err");
     }
 }

@@ -67,11 +67,25 @@ fn init_bare_remote(path: &Path) {
     git_cmd(path, &["init", "--bare", "-b", "main"]);
 }
 
+fn apply_isolated_test_git_config(repo_dir: &Path, user_name: &str, user_email: &str) {
+    let empty_hooks = repo_dir.join(".git").join("sync-tool-empty-hooks");
+    let _ = fs::create_dir_all(&empty_hooks);
+    let hooks_str = empty_hooks.to_string_lossy().to_string();
+    git_cmd(repo_dir, &["config", "--local", "user.name", user_name]);
+    git_cmd(repo_dir, &["config", "--local", "user.email", user_email]);
+    git_cmd(repo_dir, &["config", "--local", "commit.gpgsign", "false"]);
+    git_cmd(repo_dir, &["config", "--local", "tag.gpgsign", "false"]);
+    git_cmd(repo_dir, &["config", "--local", "core.autocrlf", "false"]);
+    git_cmd(
+        repo_dir,
+        &["config", "--local", "core.hooksPath", &hooks_str],
+    );
+}
+
 fn init_local_repo(path: &Path, remote_path: &Path, user_name: &str, user_email: &str) {
     fs::create_dir_all(path).expect("create local dir");
     git_cmd(path, &["init", "-b", "main"]);
-    git_cmd(path, &["config", "user.name", user_name]);
-    git_cmd(path, &["config", "user.email", user_email]);
+    apply_isolated_test_git_config(path, user_name, user_email);
     let remote_str = remote_path.to_string_lossy().to_string();
     git_cmd(path, &["remote", "add", "origin", &remote_str]);
 }
@@ -80,9 +94,19 @@ fn clone_local_repo(remote_path: &Path, dst: &Path, user_name: &str, user_email:
     let parent = dst.parent().expect("clone parent");
     let remote_str = remote_path.to_string_lossy().to_string();
     let dst_str = dst.to_string_lossy().to_string();
-    git_cmd(parent, &["clone", "-b", "main", &remote_str, &dst_str]);
-    git_cmd(dst, &["config", "user.name", user_name]);
-    git_cmd(dst, &["config", "user.email", user_email]);
+    git_cmd(
+        parent,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            "-b",
+            "main",
+            &remote_str,
+            &dst_str,
+        ],
+    );
+    apply_isolated_test_git_config(dst, user_name, user_email);
 }
 
 fn make_repo_cfg(name: &str, path: &Path) -> RepoConfig {
@@ -377,11 +401,19 @@ fn real_git_same_line_conflict_aborts_cleanly_and_pushes_backup_branch() {
         &remote,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
     );
+    let backup_branch = remote_heads
+        .lines()
+        .find(|b| b.starts_with("conflict/DeviceB-"))
+        .expect("expected conflict backup branch on remote");
+    let suffix = backup_branch.rsplit('-').next().expect("short sha suffix");
+    assert_eq!(
+        suffix.len(),
+        7,
+        "backup branch should end with 7-char short SHA: {backup_branch}"
+    );
     assert!(
-        remote_heads
-            .lines()
-            .any(|b| b.starts_with("conflict/DeviceB-")),
-        "expected conflict backup branch on remote, got: {remote_heads}"
+        suffix.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected hex short SHA suffix in {backup_branch}"
     );
 }
 
@@ -754,4 +786,130 @@ fn real_git_stage_all_skips_empty_diff_and_commits_via_stdin() {
     assert!(msg.contains("引号 \"test\" & 换行"));
     let count = git_cmd(&local, &["rev-list", "--count", "HEAD"]);
     assert_eq!(count.trim(), "1");
+}
+
+#[test]
+fn real_git_assist_mode_never_auto_commits_and_pushes_manual_commit() {
+    let ws = TempWorkspace::new("assist-mode");
+    let remote = ws.path("remote.git");
+    let local = ws.path("device-a");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+    fs::write(local.join("lib.rs"), "pub fn v1() {}\n").expect("write v1");
+    git_cmd(&local, &["add", "-A"]);
+    git_cmd(&local, &["commit", "-m", "initial manual commit"]);
+    git_cmd(&local, &["push", "-u", "origin", "main"]);
+
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+    let mut cfg = make_repo_cfg("code", &local);
+    cfg.strategy = CommitStrategy::Assist;
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+
+    // Uncommitted edit under assist mode (`allow_auto_commit = false`) must NEVER be auto-committed.
+    fs::write(local.join("lib.rs"), "pub fn v2() {}\n").expect("edit v2");
+    let dirty_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: false,
+        },
+    );
+    assert_eq!(dirty_out.status, RepoStatusKind::Dirty);
+    assert!(!dirty_out.committed);
+    assert_eq!(
+        git_cmd(&local, &["rev-list", "--count", "HEAD"]).trim(),
+        "1"
+    );
+
+    // Once user commits manually, assist sync pushes cleanly to remote.
+    git_cmd(&local, &["add", "-A"]);
+    git_cmd(&local, &["commit", "-m", "feat: add v2"]);
+    let push_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: false,
+        },
+    );
+    assert_eq!(push_out.status, RepoStatusKind::Synced);
+    assert!(!push_out.committed);
+    assert_eq!(
+        git_cmd(&remote, &["rev-list", "--count", "refs/heads/main"]).trim(),
+        "2"
+    );
+}
+
+#[test]
+fn real_git_mass_deletion_fuse_trips_and_preserves_working_tree() {
+    let ws = TempWorkspace::new("mass-delete");
+    let remote = ws.path("remote.git");
+    let local = ws.path("device-a");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+    for i in 1..=4 {
+        fs::write(local.join(format!("doc-{i}.md")), format!("content {i}\n")).expect("write doc");
+    }
+
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+    let cfg = make_repo_cfg("notes", &local);
+    let strict_safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 2,
+    };
+
+    assert_eq!(
+        execute_linear_sync(
+            &adapter,
+            &SyncContext {
+                repo: &cfg,
+                safety: &strict_safety,
+                machine_name: "DeviceA",
+                commit_template: None,
+                include_commit_body: true,
+                clock: make_clock(),
+                allow_auto_commit: true,
+            },
+        )
+        .status,
+        RepoStatusKind::Synced
+    );
+
+    // Delete 3 files (> limit 2) -> must trip safety fuse, pause, and NOT commit or push deletions.
+    for i in 1..=3 {
+        fs::remove_file(local.join(format!("doc-{i}.md"))).expect("remove doc");
+    }
+    let fuse_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &strict_safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(fuse_out.status, RepoStatusKind::FuseTripped);
+    assert!(fuse_out.should_pause);
+    assert!(!fuse_out.committed);
+    assert_eq!(
+        git_cmd(&remote, &["rev-list", "--count", "refs/heads/main"]).trim(),
+        "1"
+    );
 }

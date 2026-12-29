@@ -1,6 +1,8 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::domain::error::StateStoreError;
 use crate::domain::model::AppStateLedger;
@@ -63,19 +65,49 @@ impl StateStorePort for TomlStateStore {
             std::process::id()
         );
         let tmp_path = self.path.with_file_name(tmp_name);
-        fs::write(&tmp_path, rendered).map_err(|source| StateStoreError::WriteFailed {
-            path: tmp_path.display().to_string(),
-            source,
-        })?;
-        if let Err(source) = fs::rename(&tmp_path, &self.path) {
+        write_and_sync_temp_file(&tmp_path, rendered.as_bytes()).map_err(|source| {
             let _ = fs::remove_file(&tmp_path);
-            return Err(StateStoreError::WriteFailed {
+            StateStoreError::WriteFailed {
+                path: tmp_path.display().to_string(),
+                source,
+            }
+        })?;
+        rename_with_windows_retry(&tmp_path, &self.path).map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            StateStoreError::WriteFailed {
                 path: self.path.display().to_string(),
                 source,
-            });
-        }
+            }
+        })?;
         Ok(())
     }
+}
+
+fn write_and_sync_temp_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+fn rename_with_windows_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < MAX_ATTEMPTS && is_retryable_rename_error(&err) => {
+                std::thread::sleep(Duration::from_millis(20 * attempt as u64));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop always returns on attempt == MAX_ATTEMPTS")
+}
+
+fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[cfg(test)]
@@ -83,10 +115,18 @@ mod tests {
     use super::*;
     use crate::domain::model::RepoPersistedState;
 
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn loads_empty_when_missing_and_roundtrips_atomically() {
         let dir = std::env::temp_dir().join(format!("sync-tool-state-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
         let store = TomlStateStore::new(dir.join("state.toml"));
 
         let empty = store.load().expect("missing file yields empty ledger");
@@ -106,8 +146,6 @@ mod tests {
 
         let reloaded = store.load().expect("reload succeeds");
         assert_eq!(reloaded, ledger);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -115,6 +153,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("sync-tool-state-corrupt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
         fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("state.toml");
         fs::write(&path, "[[[not valid toml").expect("write broken file");
@@ -124,7 +163,5 @@ mod tests {
             store.load(),
             Err(StateStoreError::ParseFailed { .. })
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

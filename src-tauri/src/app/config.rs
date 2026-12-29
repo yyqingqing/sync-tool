@@ -1,16 +1,25 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::error::ConfigError;
 use crate::domain::model::{CommitStrategy, ConflictStrategy};
-use crate::domain::safety::SafetyRules;
+use crate::domain::safety::{SafetyRules, is_unc_path};
 use crate::domain::strategy::{StrategyPolicy, parse_hh_mm};
+
+const MAX_POLL_INTERVAL_SECONDS: u64 = 86_400;
+const MAX_GIT_TIMEOUT_SECONDS: u64 = 600;
+const MAX_FILE_SIZE_MB_LIMIT: u64 = 10_240;
+const MAX_DELETE_COUNT_LIMIT: usize = 100_000;
+const MAX_IDLE_COMMIT_MINUTES: u64 = 1_440;
+const MAX_SESSION_MINUTES_LIMIT: u64 = 10_080;
+const MAX_REMIND_DIRTY_MINUTES: u64 = 10_080;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -246,24 +255,28 @@ impl AppConfig {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let salt = (&TEMP_FILE_SEQ as *const AtomicU64 as usize) ^ (seq as usize);
         let tmp_name = format!(
-            ".{}.tmp.{nanos}.{seq}",
+            ".{}.tmp.{salt:x}.{nanos}.{seq}",
             path.file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("config.toml"),
         );
         let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, rendered).map_err(|source| ConfigError::WriteFailed {
-            path: tmp_path.display().to_string(),
-            source,
-        })?;
-        if let Err(source) = fs::rename(&tmp_path, path) {
+        write_and_sync_temp_file(&tmp_path, rendered.as_bytes()).map_err(|source| {
             let _ = fs::remove_file(&tmp_path);
-            return Err(ConfigError::WriteFailed {
+            ConfigError::WriteFailed {
+                path: tmp_path.display().to_string(),
+                source,
+            }
+        })?;
+        rename_with_windows_retry(&tmp_path, path).map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            ConfigError::WriteFailed {
                 path: path.display().to_string(),
                 source,
-            });
-        }
+            }
+        })?;
         Ok(())
     }
 
@@ -281,29 +294,8 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.general.poll_interval_seconds < 30 {
-            return Err(ConfigError::Validation(
-                "general.poll_interval_seconds 不能小于 30 秒".to_string(),
-            ));
-        }
-        if self.general.git_timeout_seconds < 5 {
-            return Err(ConfigError::Validation(
-                "general.git_timeout_seconds 不能小于 5 秒".to_string(),
-            ));
-        }
-        if self.safety.max_file_size_mb == 0 {
-            return Err(ConfigError::Validation(
-                "safety.max_file_size_mb 必须大于 0".to_string(),
-            ));
-        }
-        if let Some(tpl) = &self.general.commit_message_template
-            && tpl.trim().is_empty()
-        {
-            return Err(ConfigError::Validation(
-                "general.commit_message_template 不能为空白字符串（若使用默认模板请省略该字段）"
-                    .to_string(),
-            ));
-        }
+        validate_general(&self.general)?;
+        validate_safety(&self.safety)?;
 
         let mut names = HashSet::new();
         let mut paths = HashSet::new();
@@ -312,6 +304,114 @@ impl AppConfig {
         }
         Ok(())
     }
+}
+
+fn validate_general(general: &GeneralConfig) -> Result<(), ConfigError> {
+    if general.poll_interval_seconds < 30
+        || general.poll_interval_seconds > MAX_POLL_INTERVAL_SECONDS
+    {
+        return Err(ConfigError::Validation(format!(
+            "general.poll_interval_seconds 必须在 30 ~ {MAX_POLL_INTERVAL_SECONDS} 秒之间"
+        )));
+    }
+    if general.git_timeout_seconds < 5 || general.git_timeout_seconds > MAX_GIT_TIMEOUT_SECONDS {
+        return Err(ConfigError::Validation(format!(
+            "general.git_timeout_seconds 必须在 5 ~ {MAX_GIT_TIMEOUT_SECONDS} 秒之间"
+        )));
+    }
+    if let Some(git_path) = &general.git_path {
+        let raw = git_path.to_string_lossy();
+        if raw.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "general.git_path 不能为空白字符串（若使用系统 PATH 请省略该字段）".to_string(),
+            ));
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(ConfigError::Validation(
+                "general.git_path 不能包含控制字符".to_string(),
+            ));
+        }
+        if is_unc_path(git_path) {
+            return Err(ConfigError::Validation(
+                "general.git_path 不允许指向网络共享（UNC）路径".to_string(),
+            ));
+        }
+    }
+    if let Some(tpl) = &general.commit_message_template
+        && tpl.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(
+            "general.commit_message_template 不能为空白字符串（若使用默认模板请省略该字段）"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_safety(safety: &SafetyConfig) -> Result<(), ConfigError> {
+    if safety.max_file_size_mb == 0 || safety.max_file_size_mb > MAX_FILE_SIZE_MB_LIMIT {
+        return Err(ConfigError::Validation(format!(
+            "safety.max_file_size_mb 必须在 1 ~ {MAX_FILE_SIZE_MB_LIMIT} MB 之间"
+        )));
+    }
+    if safety.max_delete_count_per_commit > MAX_DELETE_COUNT_LIMIT {
+        return Err(ConfigError::Validation(format!(
+            "safety.max_delete_count_per_commit 不能大于 {MAX_DELETE_COUNT_LIMIT}"
+        )));
+    }
+    let mut seen_patterns = HashSet::new();
+    for raw in &safety.ignore_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Validation(
+                "safety.ignore_patterns 不能包含空白条目".to_string(),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(ConfigError::Validation(
+                "safety.ignore_patterns 不能包含控制字符".to_string(),
+            ));
+        }
+        if trimmed == "*" || trimmed == "**" {
+            return Err(ConfigError::Validation(
+                "safety.ignore_patterns 禁止配置全盘通配符 '*' 或 '**'".to_string(),
+            ));
+        }
+        if !seen_patterns.insert(trimmed.to_ascii_lowercase()) {
+            return Err(ConfigError::Validation(format!(
+                "safety.ignore_patterns 存在重复规则: {trimmed}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_and_sync_temp_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+fn rename_with_windows_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < MAX_ATTEMPTS && is_retryable_rename_error(&err) => {
+                std::thread::sleep(Duration::from_millis(20 * attempt as u64));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop always returns on attempt == MAX_ATTEMPTS")
+}
+
+fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Windows ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn validate_repo(
@@ -383,9 +483,15 @@ fn validate_repo(
 
     match repo.strategy {
         CommitStrategy::Session => {
-            if repo.idle_commit_minutes == 0 {
+            if repo.idle_commit_minutes == 0 || repo.idle_commit_minutes > MAX_IDLE_COMMIT_MINUTES {
                 return Err(ConfigError::Validation(format!(
-                    "仓库 {} 的 idle_commit_minutes 必须大于 0",
+                    "仓库 {} 的 idle_commit_minutes 必须在 1 ~ {MAX_IDLE_COMMIT_MINUTES} 之间",
+                    repo.name
+                )));
+            }
+            if repo.max_session_minutes > MAX_SESSION_MINUTES_LIMIT {
+                return Err(ConfigError::Validation(format!(
+                    "仓库 {} 的 max_session_minutes 不能超过 {MAX_SESSION_MINUTES_LIMIT}",
                     repo.name
                 )));
             }
@@ -403,19 +509,28 @@ fn validate_repo(
                     repo.name
                 )));
             }
+            let mut seen_slots = HashSet::new();
             for slot in &repo.schedule_times {
-                parse_hh_mm(slot).map_err(|msg| {
+                let parsed = parse_hh_mm(slot).map_err(|msg| {
                     ConfigError::Validation(format!(
                         "仓库 {} 的定时时间格式无效 ({}): {}",
                         repo.name, slot, msg
                     ))
                 })?;
+                if !seen_slots.insert(parsed) {
+                    return Err(ConfigError::Validation(format!(
+                        "仓库 {} 的 schedule_times 包含重复时刻: {}",
+                        repo.name, slot
+                    )));
+                }
             }
         }
         CommitStrategy::Assist => {
-            if repo.remind_dirty_minutes == 0 {
+            if repo.remind_dirty_minutes == 0
+                || repo.remind_dirty_minutes > MAX_REMIND_DIRTY_MINUTES
+            {
                 return Err(ConfigError::Validation(format!(
-                    "仓库 {} 的 remind_dirty_minutes 必须大于 0",
+                    "仓库 {} 的 remind_dirty_minutes 必须在 1 ~ {MAX_REMIND_DIRTY_MINUTES} 之间",
                     repo.name
                 )));
             }
@@ -498,6 +613,13 @@ fn sanitize_branch_token(input: &str) -> String {
 mod tests {
     use super::*;
 
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn parses_multi_strategy_config_and_templates() {
         let raw = r#"
@@ -551,6 +673,7 @@ remind_dirty_minutes = 45
             .unwrap_or(0);
         let tmp_dir = std::env::temp_dir().join(format!("sync-tool-cfg-test-{nanos}-{seq}"));
         let _ = fs::remove_dir_all(&tmp_dir);
+        let _guard = TempDirGuard(tmp_dir.clone());
         let cfg_path = tmp_dir.join("config.toml");
 
         let (cfg, created) =
@@ -570,7 +693,5 @@ remind_dirty_minutes = 45
             invalid.validate(),
             Err(ConfigError::Validation(_))
         ));
-
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

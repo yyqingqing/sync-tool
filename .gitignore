@@ -18,12 +18,16 @@ config.toml
 state.toml
 *.log
 logs/
+.env
+.env.*
+*.local
 
 # OS & editor junk
 Thumbs.db
 desktop.ini
 .DS_Store
 *.tmp
+*.tmp.*
 ~$*
 .vscode/
 .idea/

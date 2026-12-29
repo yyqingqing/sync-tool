@@ -44,6 +44,7 @@ mod imp {
     use crossbeam_channel::Sender;
     use tracing::{info, warn};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::RemoteDesktop::{
         NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
@@ -52,21 +53,55 @@ mod imp {
         ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-        MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
-        TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST,
-        WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK,
-        WTS_SESSION_UNLOCK,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, FindWindowW, GetMessageW, MB_ICONERROR, MB_OK, MSG, MSGFLT_ALLOW,
+        MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+        RegisterClassW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST,
+        WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     use super::{PowerLifecycleHooks, SystemEvent};
 
-    const WINDOW_CLASS_NAME: &str = "SyncToolHiddenEventWindow\0";
+    const BASE_WINDOW_CLASS_NAME: &str = "SyncToolHiddenEventWindow";
     const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(4);
     const SUSPEND_FLUSH_BUDGET: Duration = Duration::from_millis(1800);
 
     pub const WM_APP_QUIT: u32 = 0x8002;
     pub const WM_APP_SHOW_MAIN: u32 = 0x8003;
+
+    fn window_class_wide(scope: Option<&str>) -> Vec<u16> {
+        let name = match scope {
+            Some(id) => format!("{BASE_WINDOW_CLASS_NAME}_{id}"),
+            None => BASE_WINDOW_CLASS_NAME.to_string(),
+        };
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Attach to the parent console (if any) so `--check-config` prints output even in Windows
+    /// release builds compiled with `windows_subsystem = "windows"`.
+    pub fn attach_parent_console() {
+        // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` is a safe Win32 call that returns 0 if
+        // launched without a parent console (e.g., from Explorer).
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
+    /// Display a native Win32 error dialog for fatal interactive startup errors in GUI builds.
+    pub fn show_fatal_error_dialog(title: &str, message: &str) {
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Both `title_w` and `msg_w` are null-terminated UTF-16 buffers valid across the call.
+        unsafe {
+            MessageBoxW(
+                ptr::null_mut(),
+                msg_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 
     /// Active HWND cleared atomically on `WM_DESTROY` / `Drop` so neither double-destroy nor
     /// stale `PostMessageW` to a recycled handle can ever occur.
@@ -94,9 +129,9 @@ mod imp {
         }
     }
 
-    /// Notify an already-running `sync-tool` instance to open or focus its management window.
-    pub fn signal_existing_instance_show_main() -> bool {
-        let class_name: Vec<u16> = WINDOW_CLASS_NAME.encode_utf16().collect();
+    /// Notify an already-running `sync-tool` instance (matching `scope`) to open or focus its window.
+    pub fn signal_existing_instance_show_main(scope: Option<&str>) -> bool {
+        let class_name = window_class_wide(scope);
         // SAFETY: `class_name` is null-terminated UTF-16 valid for the call; `FindWindowW` returns
         // a valid HWND or null, and `PostMessageW` safely ignores invalid/closing handles.
         unsafe {
@@ -115,7 +150,11 @@ mod imp {
     }
 
     impl SystemEventWindow {
-        pub fn create(tx: Sender<SystemEvent>, hooks: PowerLifecycleHooks) -> Result<Self> {
+        pub fn create(
+            scope: Option<&str>,
+            tx: Sender<SystemEvent>,
+            hooks: PowerLifecycleHooks,
+        ) -> Result<Self> {
             if let Ok(mut slot) = EVENT_TX.lock() {
                 *slot = Some(tx);
             }
@@ -123,7 +162,7 @@ mod imp {
                 *slot = Some(hooks);
             }
 
-            let class_name: Vec<u16> = WINDOW_CLASS_NAME.encode_utf16().collect();
+            let class_name = window_class_wide(scope);
             let title: Vec<u16> = "sync-tool-lifecycle\0".encode_utf16().collect();
 
             // SAFETY: Null module name returns the current executable's HINSTANCE.
@@ -147,10 +186,11 @@ mod imp {
                 RegisterClassW(&wc);
             }
 
-            // SAFETY: Both UTF-16 strings are null-terminated and valid for the duration of the call.
+            // SAFETY: Both UTF-16 strings are null-terminated and valid for the duration of the call;
+            // `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` ensures the invisible window never appears in Alt-Tab.
             let hwnd = unsafe {
                 CreateWindowExW(
-                    0,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class_name.as_ptr(),
                     title.as_ptr(),
                     WS_OVERLAPPED,
@@ -170,6 +210,12 @@ mod imp {
                 bail!("创建 Windows 隐藏生命周期监听窗口失败");
             }
             ACTIVE_HWND.store(hwnd as isize, Ordering::Release);
+
+            // SAFETY: `hwnd` is a valid top-level window created on this thread; allows cross-IL
+            // single-instance wakeup messages (`WM_APP_SHOW_MAIN`) through Windows UIPI.
+            unsafe {
+                ChangeWindowMessageFilterEx(hwnd, WM_APP_SHOW_MAIN, MSGFLT_ALLOW, ptr::null_mut());
+            }
 
             // SAFETY: `hwnd` is a valid top-level window created on this thread.
             let registered =
@@ -366,14 +412,22 @@ mod imp {
         pub fn post_quit(self) {}
     }
 
-    pub fn signal_existing_instance_show_main() -> bool {
+    pub fn attach_parent_console() {}
+
+    pub fn show_fatal_error_dialog(_title: &str, _message: &str) {}
+
+    pub fn signal_existing_instance_show_main(_scope: Option<&str>) -> bool {
         false
     }
 
     pub struct SystemEventWindow;
 
     impl SystemEventWindow {
-        pub fn create(_tx: Sender<SystemEvent>, _hooks: PowerLifecycleHooks) -> Result<Self> {
+        pub fn create(
+            _scope: Option<&str>,
+            _tx: Sender<SystemEvent>,
+            _hooks: PowerLifecycleHooks,
+        ) -> Result<Self> {
             Ok(Self)
         }
 
@@ -385,7 +439,10 @@ mod imp {
     }
 }
 
-pub use imp::{SystemEventWindow, WindowHandle, signal_existing_instance_show_main};
+pub use imp::{
+    SystemEventWindow, WindowHandle, attach_parent_console, show_fatal_error_dialog,
+    signal_existing_instance_show_main,
+};
 
 /// Owns the dedicated Win32 hidden lifecycle message-loop thread and joins it cleanly on shutdown.
 pub struct SystemEventLoopHandle {
@@ -421,6 +478,7 @@ impl Drop for SystemEventLoopHandle {
 /// Spawn a dedicated Win32 message-loop thread hosting the invisible top-level event window
 /// so it coexists cleanly with Tauri's main UI event loop at 0% idle CPU.
 pub fn spawn_system_event_loop(
+    scope: Option<String>,
     power_hooks: PowerLifecycleHooks,
 ) -> Result<(SystemEventLoopHandle, Receiver<SystemEvent>)> {
     let (evt_tx, evt_rx): (Sender<SystemEvent>, Receiver<SystemEvent>) = unbounded();
@@ -429,7 +487,7 @@ pub fn spawn_system_event_loop(
     let loop_thread = std::thread::Builder::new()
         .name("win-lifecycle-events".into())
         .spawn(
-            move || match SystemEventWindow::create(evt_tx, power_hooks) {
+            move || match SystemEventWindow::create(scope.as_deref(), evt_tx, power_hooks) {
                 Ok(window) => {
                     let handle = window.handle();
                     let _ = ready_tx.send(Ok(handle));

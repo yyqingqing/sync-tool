@@ -17,7 +17,7 @@
 
 ## 环境准备与构建
 
-> 本项目依赖 Rust MSVC 工具链（含 `rustc`、`cargo`）、Node.js 与 `pnpm`，以及 Windows 10/11 系统自带 Edge WebView2。
+> 本项目依赖 **Git for Windows（`git.exe`，需在 `PATH` 或通过 `general.git_path` 指定）**、Rust MSVC 工具链（含 `rustc`、`cargo`）、Node.js 与 `pnpm`，以及 Windows 10/11 系统自带 Edge WebView2。
 
 1. 安装前端依赖：
    ```powershell
@@ -42,6 +42,7 @@
    ```powershell
    .\src-tauri\target\release\sync-tool.exe --check-config
    .\src-tauri\target\release\sync-tool.exe --minimized
+   .\src-tauri\target\release\sync-tool.exe --config D:\path\to\config.toml
    ```
 
 ## 双栈四层工程结构
@@ -50,7 +51,9 @@
 sync-tool/
 ├── package.json / pnpm-lock.yaml / biome.json / tsconfig.json / vite.config.ts
 ├── config.example.toml
-├── scripts/check-gate.ps1        # 双栈强制提交门禁脚本
+├── scripts/
+│   ├── check-gate.ps1            # 双栈强制提交门禁脚本
+│   └── build-release.ps1         # Release 打包、版本三致校验与 SHA256SUMS 生成
 ├── src/                          # React + TypeScript + Tailwind CSS v4 管理界面
 │   ├── api/                      #   第 1 层：唯一允许导入 @tauri-apps/* 的 IPC 边界
 │   ├── hooks/                    #   第 2 层：状态管理与事件订阅生命周期
@@ -64,8 +67,8 @@ sync-tool/
     │   ├── domain/               #   第 1 层：纯领域模型、策略状态机、安全熔断、端口 Trait
     │   ├── app/                  #   第 2 层：配置校验/热重载、Commit-First 同步服务、多仓调度
     │   ├── infra/                #   第 3 层：git.exe 适配、notify 监听、state.toml 账本、日志
-    │   └── platform/             #   第 4 层：CLI、单实例、Win32 生命周期线程、Tauri 托盘与 Commands
+    │   └── platform/             #   第 4 层：CLI、单实例、Win32 生命周期、启动装配、通知、托盘与 Commands
     └── tests/
-        ├── sync_flow.rs          #   Mock 黑盒集成测试 + M3 IPC 契约与安全白名单测试
-        └── real_git_flow.rs      #   真实本地 git.exe 双设备端到端测试
+        ├── sync_flow.rs          #   Mock 黑盒集成测试、M3 IPC 契约、M4 通知/电源收尾与安全回归测试
+        └── real_git_flow.rs      #   真实本地 git.exe 双设备线性同步、冲突兜底与熔断端到端测试
 ```
