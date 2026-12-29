@@ -25,6 +25,8 @@ struct MockGitState {
     remote_branch_exists: bool,
     divergence: Option<BranchDivergence>,
     rebase_conflicts: bool,
+    rebase_non_conflict_fails: bool,
+    rebase_abort_fails: bool,
     calls: Vec<String>,
 }
 
@@ -49,6 +51,8 @@ impl Default for MockGitState {
             remote_branch_exists: true,
             divergence: None,
             rebase_conflicts: false,
+            rebase_non_conflict_fails: false,
+            rebase_abort_fails: false,
             calls: Vec::new(),
         }
     }
@@ -131,34 +135,47 @@ impl GitPort for MockGitPort {
             }))
     }
 
-    fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+    fn merge_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
         self.state
             .lock()
             .expect("mock lock")
             .calls
-            .push(format!("pull_ff:{remote}/{branch}"));
+            .push(format!("merge_ff:{remote}/{branch}"));
         Ok(())
     }
 
-    fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+    fn rebase_onto_remote(&self, remote: &str, branch: &str) -> Result<(), GitError> {
         let mut st = self.state.lock().expect("mock lock");
-        st.calls.push(format!("pull_rebase:{remote}/{branch}"));
+        st.calls.push(format!("rebase_onto:{remote}/{branch}"));
         if st.rebase_conflicts {
+            st.broken_state = true;
             return Err(GitError::CommandFailed {
-                args: "pull --rebase".into(),
+                args: format!("rebase refs/remotes/{remote}/{branch}"),
                 code: Some(1),
                 stderr: "CONFLICT".into(),
+            });
+        }
+        if st.rebase_non_conflict_fails {
+            return Err(GitError::CommandFailed {
+                args: format!("rebase refs/remotes/{remote}/{branch}"),
+                code: Some(128),
+                stderr: "Unable to create '.git/index.lock': File exists.".into(),
             });
         }
         Ok(())
     }
 
     fn rebase_abort(&self) -> Result<(), GitError> {
-        self.state
-            .lock()
-            .expect("mock lock")
-            .calls
-            .push("rebase_abort".into());
+        let mut st = self.state.lock().expect("mock lock");
+        st.calls.push("rebase_abort".into());
+        if st.rebase_abort_fails {
+            return Err(GitError::CommandFailed {
+                args: "rebase --abort".into(),
+                code: Some(1),
+                stderr: "Permission denied".into(),
+            });
+        }
+        st.broken_state = false;
         Ok(())
     }
 
@@ -338,7 +355,7 @@ fn rebase_conflict_aborts_and_pushes_backup_branch() {
         git.calls(),
         vec![
             "fetch:origin",
-            "pull_rebase:origin/main",
+            "rebase_onto:origin/main",
             "rebase_abort",
             "backup:origin/conflict/HomePC-20261229-150000",
         ]
@@ -1208,68 +1225,68 @@ fn m4_assist_remind_dirty_fires_periodically_without_permanent_suppression() {
     manager.shutdown_and_join();
 }
 
+struct SlowFetchGit {
+    inner: MockGitPort,
+    fetch_delay: Duration,
+}
+
+impl GitPort for SlowFetchGit {
+    fn inspect(&self) -> Result<RepoInspection, GitError> {
+        self.inner.inspect()
+    }
+    fn is_in_broken_git_state(&self) -> bool {
+        self.inner.is_in_broken_git_state()
+    }
+    fn status(&self) -> Result<WorkingTreeChanges, GitError> {
+        self.inner.status()
+    }
+    fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
+        self.inner.measure_file_sizes(rel_paths)
+    }
+    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+        self.inner.stage_all_and_commit(message)
+    }
+    fn fetch(&self, remote: &str) -> Result<(), GitError> {
+        if !self.fetch_delay.is_zero() {
+            std::thread::sleep(self.fetch_delay);
+        }
+        self.inner.fetch(remote)
+    }
+    fn has_local_commits(&self) -> Result<bool, GitError> {
+        self.inner.has_local_commits()
+    }
+    fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
+        self.inner.remote_branch_exists(remote, branch)
+    }
+    fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
+        self.inner.divergence(remote, branch)
+    }
+    fn merge_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.merge_ff_only(remote, branch)
+    }
+    fn rebase_onto_remote(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.rebase_onto_remote(remote, branch)
+    }
+    fn rebase_abort(&self) -> Result<(), GitError> {
+        self.inner.rebase_abort()
+    }
+    fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.push(remote, branch)
+    }
+    fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.push_set_upstream(remote, branch)
+    }
+    fn push_conflict_backup_branch(
+        &self,
+        remote: &str,
+        machine_name: &str,
+    ) -> Result<String, GitError> {
+        self.inner.push_conflict_backup_branch(remote, machine_name)
+    }
+}
+
 #[test]
 fn m4_flush_dirty_with_timeout_completes_fast_repos_and_bounds_slow_repos() {
-    struct SlowFetchGit {
-        inner: MockGitPort,
-        fetch_delay: Duration,
-    }
-
-    impl GitPort for SlowFetchGit {
-        fn inspect(&self) -> Result<RepoInspection, GitError> {
-            self.inner.inspect()
-        }
-        fn is_in_broken_git_state(&self) -> bool {
-            self.inner.is_in_broken_git_state()
-        }
-        fn status(&self) -> Result<WorkingTreeChanges, GitError> {
-            self.inner.status()
-        }
-        fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
-            self.inner.measure_file_sizes(rel_paths)
-        }
-        fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
-            self.inner.stage_all_and_commit(message)
-        }
-        fn fetch(&self, remote: &str) -> Result<(), GitError> {
-            if !self.fetch_delay.is_zero() {
-                std::thread::sleep(self.fetch_delay);
-            }
-            self.inner.fetch(remote)
-        }
-        fn has_local_commits(&self) -> Result<bool, GitError> {
-            self.inner.has_local_commits()
-        }
-        fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
-            self.inner.remote_branch_exists(remote, branch)
-        }
-        fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
-            self.inner.divergence(remote, branch)
-        }
-        fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.pull_ff_only(remote, branch)
-        }
-        fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.pull_rebase(remote, branch)
-        }
-        fn rebase_abort(&self) -> Result<(), GitError> {
-            self.inner.rebase_abort()
-        }
-        fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.push(remote, branch)
-        }
-        fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.push_set_upstream(remote, branch)
-        }
-        fn push_conflict_backup_branch(
-            &self,
-            remote: &str,
-            machine_name: &str,
-        ) -> Result<String, GitError> {
-            self.inner.push_conflict_backup_branch(remote, machine_name)
-        }
-    }
-
     let fast_git = Arc::new(SlowFetchGit {
         inner: MockGitPort::new(MockGitState {
             divergence: Some(BranchDivergence {
@@ -1389,69 +1406,69 @@ fn m4_flush_dirty_with_timeout_completes_fast_repos_and_bounds_slow_repos() {
     manager.shutdown_and_join();
 }
 
+struct BlockingPollGit {
+    inner: MockGitPort,
+    block_fetch: std::sync::atomic::AtomicBool,
+}
+
+impl GitPort for BlockingPollGit {
+    fn inspect(&self) -> Result<RepoInspection, GitError> {
+        self.inner.inspect()
+    }
+    fn is_in_broken_git_state(&self) -> bool {
+        self.inner.is_in_broken_git_state()
+    }
+    fn status(&self) -> Result<WorkingTreeChanges, GitError> {
+        self.inner.status()
+    }
+    fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
+        self.inner.measure_file_sizes(rel_paths)
+    }
+    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+        self.inner.stage_all_and_commit(message)
+    }
+    fn fetch(&self, remote: &str) -> Result<(), GitError> {
+        while self.block_fetch.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.inner.fetch(remote)
+    }
+    fn has_local_commits(&self) -> Result<bool, GitError> {
+        self.inner.has_local_commits()
+    }
+    fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
+        self.inner.remote_branch_exists(remote, branch)
+    }
+    fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
+        self.inner.divergence(remote, branch)
+    }
+    fn merge_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.merge_ff_only(remote, branch)
+    }
+    fn rebase_onto_remote(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.rebase_onto_remote(remote, branch)
+    }
+    fn rebase_abort(&self) -> Result<(), GitError> {
+        self.inner.rebase_abort()
+    }
+    fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.push(remote, branch)
+    }
+    fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        self.inner.push_set_upstream(remote, branch)
+    }
+    fn push_conflict_backup_branch(
+        &self,
+        remote: &str,
+        machine_name: &str,
+    ) -> Result<String, GitError> {
+        self.inner.push_conflict_backup_branch(remote, machine_name)
+    }
+}
+
 #[test]
 fn m4_expired_queued_power_flush_is_skipped_after_timeout() {
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct BlockingPollGit {
-        inner: MockGitPort,
-        block_fetch: AtomicBool,
-    }
-
-    impl GitPort for BlockingPollGit {
-        fn inspect(&self) -> Result<RepoInspection, GitError> {
-            self.inner.inspect()
-        }
-        fn is_in_broken_git_state(&self) -> bool {
-            self.inner.is_in_broken_git_state()
-        }
-        fn status(&self) -> Result<WorkingTreeChanges, GitError> {
-            self.inner.status()
-        }
-        fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
-            self.inner.measure_file_sizes(rel_paths)
-        }
-        fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
-            self.inner.stage_all_and_commit(message)
-        }
-        fn fetch(&self, remote: &str) -> Result<(), GitError> {
-            while self.block_fetch.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            self.inner.fetch(remote)
-        }
-        fn has_local_commits(&self) -> Result<bool, GitError> {
-            self.inner.has_local_commits()
-        }
-        fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
-            self.inner.remote_branch_exists(remote, branch)
-        }
-        fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
-            self.inner.divergence(remote, branch)
-        }
-        fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.pull_ff_only(remote, branch)
-        }
-        fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.pull_rebase(remote, branch)
-        }
-        fn rebase_abort(&self) -> Result<(), GitError> {
-            self.inner.rebase_abort()
-        }
-        fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.push(remote, branch)
-        }
-        fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-            self.inner.push_set_upstream(remote, branch)
-        }
-        fn push_conflict_backup_branch(
-            &self,
-            remote: &str,
-            machine_name: &str,
-        ) -> Result<String, GitError> {
-            self.inner.push_conflict_backup_branch(remote, machine_name)
-        }
-    }
 
     let git = Arc::new(BlockingPollGit {
         inner: MockGitPort::new(MockGitState::default()),
@@ -1625,4 +1642,153 @@ git_timeout_seconds = 30
     let cfg: AppConfig = toml::from_str(legacy_toml).expect("parse legacy TOML");
     cfg.validate().expect("valid legacy config");
     assert!(cfg.general.notifications_enabled);
+}
+
+#[test]
+fn w1_unmerged_conflict_entries_abort_sync_without_committing() {
+    let git = MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            unmerged: vec!["共享笔记.md".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let repo = default_repo();
+    let safety = default_safety();
+
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, true));
+    assert_eq!(outcome.status, RepoStatusKind::Conflict);
+    assert!(!outcome.committed);
+    assert!(git.calls().is_empty());
+}
+
+#[test]
+fn w1_rebase_non_conflict_error_does_not_pause_or_push_backup() {
+    let git = MockGitPort::new(MockGitState {
+        divergence: Some(BranchDivergence {
+            ahead: 1,
+            behind: 1,
+        }),
+        rebase_non_conflict_fails: true,
+        ..Default::default()
+    });
+    let repo = default_repo();
+    let safety = default_safety();
+
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, false));
+    assert_eq!(outcome.status, RepoStatusKind::Error);
+    assert!(!outcome.should_pause);
+    assert_eq!(git.calls(), vec!["fetch:origin", "rebase_onto:origin/main"]);
+}
+
+#[test]
+fn w1_rebase_abort_failure_pauses_without_pushing_detached_backup() {
+    let git = MockGitPort::new(MockGitState {
+        divergence: Some(BranchDivergence {
+            ahead: 1,
+            behind: 1,
+        }),
+        rebase_conflicts: true,
+        rebase_abort_fails: true,
+        ..Default::default()
+    });
+    let repo = default_repo();
+    let safety = default_safety();
+
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, false));
+    assert_eq!(outcome.status, RepoStatusKind::Conflict);
+    assert!(outcome.should_pause);
+    assert!(!outcome.working_tree_clean);
+    assert_eq!(
+        git.calls(),
+        vec!["fetch:origin", "rebase_onto:origin/main", "rebase_abort"]
+    );
+}
+
+#[test]
+fn w1_config_validation_rejects_bad_names_paths_and_git_flag_injection() {
+    let base_cfg = |repo: RepoConfig| AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![repo],
+    };
+
+    // Control char / NUL in repo name.
+    assert!(
+        base_cfg(RepoConfig {
+            name: "bad\0name".into(),
+            ..default_repo()
+        })
+        .validate()
+        .is_err()
+    );
+    // Leading/trailing whitespace in repo name.
+    assert!(
+        base_cfg(RepoConfig {
+            name: " notes ".into(),
+            ..default_repo()
+        })
+        .validate()
+        .is_err()
+    );
+    // Relative repo path.
+    assert!(
+        base_cfg(RepoConfig {
+            path: PathBuf::from("relative/notes"),
+            ..default_repo()
+        })
+        .validate()
+        .is_err()
+    );
+    // Duplicate repo path across different repo names (case & trailing slash variants on Windows).
+    let dup_paths = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![
+            RepoConfig {
+                name: "repo-a".into(),
+                path: PathBuf::from("C:\\Notes"),
+                ..default_repo()
+            },
+            RepoConfig {
+                name: "repo-b".into(),
+                path: PathBuf::from("c:\\notes\\"),
+                ..default_repo()
+            },
+        ],
+    };
+    assert!(dup_paths.validate().is_err());
+
+    // Git CLI flag injection & refspec characters.
+    for bad_remote in ["--upload-pack=calc", "-v", "ori gin", "origin:evil"] {
+        assert!(
+            base_cfg(RepoConfig {
+                remote: bad_remote.into(),
+                ..default_repo()
+            })
+            .validate()
+            .is_err(),
+            "remote `{bad_remote}` must be rejected"
+        );
+    }
+    for bad_branch in ["--force", "+main", "a..b", "main.lock", "feat:bar", "@{0}"] {
+        assert!(
+            base_cfg(RepoConfig {
+                branch: bad_branch.into(),
+                ..default_repo()
+            })
+            .validate()
+            .is_err(),
+            "branch `{bad_branch}` must be rejected"
+        );
+    }
+
+    // Example config must always remain valid.
+    let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("config.example.toml");
+    let example_cfg = AppConfig::load_from_path(&example_path).expect("load config.example.toml");
+    example_cfg
+        .validate()
+        .expect("config.example.toml must pass validation");
 }

@@ -1,0 +1,8 @@
+# Enforce consistent LF line endings across platforms so Biome and rustfmt gates
+# pass cleanly on fresh Windows clones regardless of core.autocrlf.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.icns binary
+*.exe binary

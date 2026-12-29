@@ -204,17 +204,69 @@ pub fn handle_run_event(event: &RunEvent, allow_exit: &AtomicBool) {
     }
 }
 
-/// Open a local file or directory via native Windows `ShellExecuteW` without spawning `cmd.exe`.
-pub fn open_with_shell(path: &Path) -> Result<(), String> {
+/// Open a local directory in Windows Explorer via `ShellExecuteW` with the `"explore"` verb
+/// so non-directory executables/scripts can never be executed accidentally.
+pub fn open_directory_with_shell(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err(format!("路径不是有效目录：{}", path.display()));
+    }
+    shell_execute_with_verb(path, "explore")
+}
+
+/// Open a managed local file (e.g. `config.toml`) via Windows `ShellExecuteW` (`"open"`).
+pub fn open_file_with_shell(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("路径不是有效文件：{}", path.display()));
+    }
+    shell_execute_with_verb(path, "open")
+}
+
+fn shell_execute_with_verb(path: &Path, verb_str: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use std::ptr;
 
+        use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        struct ComStaGuard {
+            should_uninit: bool,
+        }
+
+        impl ComStaGuard {
+            fn enter() -> Self {
+                // SAFETY: Initializes COM STA on this worker thread per Microsoft's documented
+                // `ShellExecuteW` contract; `CoUninitialize` is paired only on `S_OK`/`S_FALSE`.
+                let hr = unsafe {
+                    CoInitializeEx(
+                        ptr::null(),
+                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                    )
+                };
+                Self {
+                    should_uninit: hr == S_OK || hr == S_FALSE,
+                }
+            }
+        }
+
+        impl Drop for ComStaGuard {
+            fn drop(&mut self) {
+                if self.should_uninit {
+                    // SAFETY: Matches the successful `CoInitializeEx` call on the same thread.
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+
+        let _com_guard = ComStaGuard::enter();
+        let verb: Vec<u16> = verb_str.encode_utf16().chain(std::iter::once(0)).collect();
         let target: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -244,7 +296,7 @@ pub fn open_with_shell(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, verb_str);
         Err("非 Windows 环境暂未实现打开本地路径".to_string())
     }
 }

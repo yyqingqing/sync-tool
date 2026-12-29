@@ -306,16 +306,32 @@ impl AppConfig {
         }
 
         let mut names = HashSet::new();
+        let mut paths = HashSet::new();
         for repo in &self.repos {
-            validate_repo(repo, &mut names)?;
+            validate_repo(repo, &mut names, &mut paths)?;
         }
         Ok(())
     }
 }
 
-fn validate_repo(repo: &RepoConfig, names: &mut HashSet<String>) -> Result<(), ConfigError> {
+fn validate_repo(
+    repo: &RepoConfig,
+    names: &mut HashSet<String>,
+    paths: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
     if repo.name.trim().is_empty() {
         return Err(ConfigError::Validation("仓库 name 不能为空".to_string()));
+    }
+    if repo.name != repo.name.trim() {
+        return Err(ConfigError::Validation(format!(
+            "仓库名称不能包含首尾空白字符: {:?}",
+            repo.name
+        )));
+    }
+    if repo.name.chars().any(char::is_control) {
+        return Err(ConfigError::Validation(
+            "仓库名称不能包含控制字符（如换行或空字符）".to_string(),
+        ));
     }
     if !names.insert(repo.name.clone()) {
         return Err(ConfigError::Validation(format!(
@@ -323,12 +339,39 @@ fn validate_repo(repo: &RepoConfig, names: &mut HashSet<String>) -> Result<(), C
             repo.name
         )));
     }
-    if repo.remote.trim().is_empty() || repo.branch.trim().is_empty() {
+
+    let path_str = repo.path.to_string_lossy();
+    if path_str.trim().is_empty() {
         return Err(ConfigError::Validation(format!(
-            "仓库 {} 的 remote 和 branch 不能为空",
+            "仓库 {} 的 path 不能为空",
             repo.name
         )));
     }
+    if path_str.chars().any(char::is_control) {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {} 的 path 不能包含控制字符",
+            repo.name
+        )));
+    }
+    if !repo.path.is_absolute() {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {} 的 path 必须为绝对路径: {}",
+            repo.name,
+            repo.path.display()
+        )));
+    }
+    let normalized_path = normalize_repo_path_key(&repo.path);
+    if !paths.insert(normalized_path) {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {} 与其他仓库指向了相同的本地目录: {}",
+            repo.name,
+            repo.path.display()
+        )));
+    }
+
+    validate_git_ref_name(&repo.name, "remote", &repo.remote)?;
+    validate_git_ref_name(&repo.name, "branch", &repo.branch)?;
+
     if let Some(tpl) = &repo.commit_message_template
         && tpl.trim().is_empty()
     {
@@ -379,6 +422,57 @@ fn validate_repo(repo: &RepoConfig, names: &mut HashSet<String>) -> Result<(), C
         }
     }
     Ok(())
+}
+
+fn validate_git_ref_name(repo_name: &str, field: &str, value: &str) -> Result<(), ConfigError> {
+    if value.trim().is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {repo_name} 的 {field} 不能为空"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {repo_name} 的 {field} 不能以 '-' 开头: {value}"
+        )));
+    }
+    let has_forbidden_char = value.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '+' | ':' | '~' | '^' | '?' | '*' | '[' | '\\')
+    });
+    let has_forbidden_seq = value == "@"
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.ends_with(".lock")
+        || value.contains("..")
+        || value.contains("//")
+        || value.contains("@{");
+    if has_forbidden_char || has_forbidden_seq {
+        return Err(ConfigError::Validation(format!(
+            "仓库 {repo_name} 的 {field} 包含非法 Git 名称字符: {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_repo_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let unified = raw.replace('/', "\\");
+    let stripped = unified.strip_prefix(r"\\?\").unwrap_or(&unified);
+    let trimmed = stripped.trim_end_matches('\\');
+    let key = if trimmed.is_empty() {
+        stripped
+    } else {
+        trimmed
+    };
+    if cfg!(windows) {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_string()
+    }
 }
 
 fn sanitize_branch_token(input: &str) -> String {

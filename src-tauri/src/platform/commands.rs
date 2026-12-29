@@ -17,7 +17,9 @@ use crate::infra::git_cli::GitCliAdapter;
 use crate::infra::logging::LogRingBuffer;
 use crate::infra::watcher::RepoWatchers;
 use crate::platform::notifications::TauriNotifier;
-use crate::platform::tray::{MAIN_WINDOW_LABEL, TrayState, open_with_shell};
+use crate::platform::tray::{
+    MAIN_WINDOW_LABEL, TrayState, open_directory_with_shell, open_file_with_shell,
+};
 use crate::platform::win_events::SystemEventLoopHandle;
 
 pub const EVENT_SNAPSHOTS_UPDATED: &str = "sync://snapshots-updated";
@@ -125,13 +127,30 @@ impl AppState {
     pub fn open_managed_path_sync(&self, target: &ManagedPathTarget) -> Result<(), ApiError> {
         let cfg = self.current_config();
         let resolved = resolve_managed_path(&self.config_path, &self.log_dir, &cfg, target)?;
-        if !resolved.exists() {
-            return Err(ApiError::new(
-                "PATH_NOT_FOUND",
-                format!("目标路径不存在：{}", resolved.display()),
-            ));
+        match target {
+            ManagedPathTarget::ConfigFile => {
+                if !resolved.is_file() {
+                    return Err(ApiError::new(
+                        "PATH_NOT_FOUND",
+                        format!("目标配置文件不存在或不是普通文件：{}", resolved.display()),
+                    ));
+                }
+                open_file_with_shell(&resolved)
+                    .map_err(|msg| ApiError::new("OPEN_PATH_FAILED", msg))
+            }
+            ManagedPathTarget::ConfigDir
+            | ManagedPathTarget::LogDir
+            | ManagedPathTarget::RepoDir { .. } => {
+                if !resolved.is_dir() {
+                    return Err(ApiError::new(
+                        "PATH_NOT_FOUND",
+                        format!("目标目录不存在或不是文件夹：{}", resolved.display()),
+                    ));
+                }
+                open_directory_with_shell(&resolved)
+                    .map_err(|msg| ApiError::new("OPEN_PATH_FAILED", msg))
+            }
         }
-        open_with_shell(&resolved).map_err(|msg| ApiError::new("OPEN_PATH_FAILED", msg))
     }
 
     pub fn save_and_reload_blocking(

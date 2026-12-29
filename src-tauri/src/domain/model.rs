@@ -287,6 +287,8 @@ pub struct WorkingTreeChanges {
     pub renamed: Vec<String>,
     /// Destination relative paths for renamed/copied files so safety size checks inspect them.
     pub renamed_target_paths: Vec<String>,
+    /// Unmerged conflict index entries (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`).
+    pub unmerged: Vec<String>,
 }
 
 impl WorkingTreeChanges {
@@ -295,10 +297,19 @@ impl WorkingTreeChanges {
             && self.modified.is_empty()
             && self.deleted.is_empty()
             && self.renamed.is_empty()
+            && self.unmerged.is_empty()
+    }
+
+    pub fn has_unmerged(&self) -> bool {
+        !self.unmerged.is_empty()
     }
 
     pub fn total_count(&self) -> usize {
-        self.added.len() + self.modified.len() + self.deleted.len() + self.renamed.len()
+        self.added.len()
+            + self.modified.len()
+            + self.deleted.len()
+            + self.renamed.len()
+            + self.unmerged.len()
     }
 
     pub fn changed_content_paths(&self) -> Vec<String> {

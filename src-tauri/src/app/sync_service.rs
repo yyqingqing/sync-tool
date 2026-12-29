@@ -95,6 +95,23 @@ pub fn execute_linear_sync(git: &dyn GitPort, ctx: &SyncContext<'_>) -> SyncOutc
         }
     };
 
+    if changes.has_unmerged() {
+        warn!(
+            repo = %ctx.repo.name,
+            count = changes.unmerged.len(),
+            "工作区存在未合并冲突文件，跳过自动同步以防提交冲突标记"
+        );
+        return SyncOutcome::ok(
+            RepoStatusKind::Conflict,
+            format!(
+                "工作区存在 {} 个未合并冲突文件，请先人工解决冲突",
+                changes.unmerged.len()
+            ),
+            false,
+            false,
+        );
+    }
+
     let mut working_tree_dirty = !changes.is_empty();
     let mut committed = false;
 
@@ -291,15 +308,37 @@ fn reconcile_with_remote(
                 );
             }
 
-            // Strictly linear history: rebase instead of merge.
-            match git.pull_rebase(&ctx.repo.remote, &ctx.repo.branch) {
+            // Strictly linear history: rebase onto already-fetched remote tracking ref (no second network call).
+            match git.rebase_onto_remote(&ctx.repo.remote, &ctx.repo.branch) {
                 Ok(()) => {
                     info!(repo = %ctx.repo.name, ahead, behind, "线性 rebase 成功，准备推送");
                     push_and_build_outcome(git, ctx.repo, false, committed)
                 }
                 Err(e) => {
+                    if !git.is_in_broken_git_state() {
+                        error!(repo = %ctx.repo.name, error = %e, "线性变基失败（非合并冲突）");
+                        return SyncOutcome::ok(
+                            RepoStatusKind::Error,
+                            format!("线性变基失败: {e}"),
+                            true,
+                            committed,
+                        );
+                    }
                     warn!(repo = %ctx.repo.name, error = %e, "rebase 发生冲突，立即中止并还原现场");
-                    let _ = git.rebase_abort();
+                    let abort_res = git.rebase_abort();
+                    if abort_res.is_err() || git.is_in_broken_git_state() {
+                        error!(
+                            repo = %ctx.repo.name,
+                            abort_error = ?abort_res.err(),
+                            "git rebase --abort 还原失败，暂停自动同步等待人工处理"
+                        );
+                        return SyncOutcome::paused(
+                            RepoStatusKind::Conflict,
+                            "变基冲突后自动还原失败，仓库仍处于变基状态，请手动执行 git rebase --abort（已暂停）",
+                            false,
+                            committed,
+                        );
+                    }
                     handle_conflict(git, ctx.repo, ctx.machine_name, committed)
                 }
             }
@@ -388,7 +427,7 @@ fn handle_unborn_local_with_remote(
             committed,
         );
     }
-    match git.pull_ff_only(&ctx.repo.remote, &ctx.repo.branch) {
+    match git.merge_ff_only(&ctx.repo.remote, &ctx.repo.branch) {
         Ok(()) => SyncOutcome::ok(
             RepoStatusKind::Synced,
             "已拉取远端初始历史",
@@ -423,7 +462,7 @@ fn pull_ff_outcome(
             committed,
         );
     }
-    match git.pull_ff_only(&repo.remote, &repo.branch) {
+    match git.merge_ff_only(&repo.remote, &repo.branch) {
         Ok(()) => {
             info!(repo = %repo.name, behind, "快进拉取成功");
             SyncOutcome::ok(

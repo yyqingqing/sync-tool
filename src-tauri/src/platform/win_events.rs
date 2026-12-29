@@ -257,6 +257,8 @@ mod imp {
         }
     }
 
+    // SAFETY: Win32 window procedure callback invoked exclusively by Windows on the thread that
+    // created `hwnd`; every FFI call inside is individually guarded by an unsafe block.
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,

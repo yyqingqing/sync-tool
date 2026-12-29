@@ -251,6 +251,39 @@ impl GitPort for GitCliAdapter {
             });
         };
 
+        // Reject bare repositories and subdirectories of a parent repository so `git add -A`
+        // cannot accidentally commit a parent monorepo and `measure_file_sizes` always resolves accurately.
+        let is_work_tree = match self.run(&["rev-parse", "--is-inside-work-tree"]) {
+            Ok(out) => out.trim().eq_ignore_ascii_case("true"),
+            Err(GitError::CommandFailed { .. }) => false,
+            Err(e) => return Err(e),
+        };
+        if !is_work_tree {
+            return Ok(RepoInspection {
+                path_exists: true,
+                is_git_repo: false,
+                ..Default::default()
+            });
+        }
+        let toplevel = match self.run(&["rev-parse", "--show-toplevel"]) {
+            Ok(out) => PathBuf::from(out.trim()),
+            Err(GitError::CommandFailed { .. }) => {
+                return Ok(RepoInspection {
+                    path_exists: true,
+                    is_git_repo: false,
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if !paths_refer_to_same_dir(&toplevel, &self.repo_path) {
+            return Ok(RepoInspection {
+                path_exists: true,
+                is_git_repo: false,
+                ..Default::default()
+            });
+        }
+
         let (current_branch, detached_head) =
             match self.run(&["symbolic-ref", "--quiet", "--short", "HEAD"]) {
                 Ok(out) => {
@@ -303,8 +336,11 @@ impl GitPort for GitCliAdapter {
             "MERGE_HEAD",
             "REBASE_HEAD",
             "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
             "rebase-merge",
             "rebase-apply",
+            "sequencer",
         ]
         .iter()
         .any(|marker| git_dir.join(marker).exists())
@@ -338,7 +374,7 @@ impl GitPort for GitCliAdapter {
     }
 
     fn fetch(&self, remote: &str) -> Result<(), GitError> {
-        self.run(&["fetch", remote])?;
+        self.run(&["fetch", "--", remote])?;
         Ok(())
     }
 
@@ -360,8 +396,8 @@ impl GitPort for GitCliAdapter {
     }
 
     fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
-        let range = format!("HEAD...{remote}/{branch}");
-        let out = self.run(&["rev-list", "--left-right", "--count", &range])?;
+        let range = format!("HEAD...refs/remotes/{remote}/{branch}");
+        let out = self.run(&["rev-list", "--left-right", "--count", &range, "--"])?;
         let mut parts = out.split_whitespace();
         let ahead = parts
             .next()
@@ -382,13 +418,15 @@ impl GitPort for GitCliAdapter {
         Ok(BranchDivergence { ahead, behind })
     }
 
-    fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-        self.run(&["pull", "--ff-only", remote, branch])?;
+    fn merge_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        let upstream = format!("refs/remotes/{remote}/{branch}");
+        self.run(&["merge", "--ff-only", &upstream])?;
         Ok(())
     }
 
-    fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-        self.run(&["pull", "--rebase", remote, branch])?;
+    fn rebase_onto_remote(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+        let upstream = format!("refs/remotes/{remote}/{branch}");
+        self.run(&["rebase", &upstream])?;
         Ok(())
     }
 
@@ -398,12 +436,14 @@ impl GitPort for GitCliAdapter {
     }
 
     fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-        self.run(&["push", remote, branch])?;
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        self.run(&["push", "--", remote, &refspec])?;
         Ok(())
     }
 
     fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
-        self.run(&["push", "-u", remote, branch])?;
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        self.run(&["push", "-u", "--", remote, &refspec])?;
         Ok(())
     }
 
@@ -425,19 +465,41 @@ impl GitPort for GitCliAdapter {
         );
         let backup_branch = format!("conflict/{machine_name}-{stamp}");
         let refspec = format!("HEAD:refs/heads/{backup_branch}");
-        self.run(&["push", remote, &refspec])?;
+        self.run(&["push", "--", remote, &refspec])?;
         Ok(backup_branch)
     }
 }
 
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let trimmed = stripped.trim_end_matches('\\');
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
 /// Lossless parser for `git status --porcelain=v1 -uall -z` output.
-/// Handles Chinese paths, spaces, quotes, mixed staged/unstaged flags, and `R`/`C` pairs.
+/// Handles Chinese paths, spaces, quotes, mixed staged/unstaged flags, unmerged conflicts, and `R`/`C` pairs.
 pub fn parse_porcelain_z(raw: &str) -> WorkingTreeChanges {
     let mut changes = WorkingTreeChanges::default();
     let mut entries = raw.split('\0');
 
     while let Some(entry) = entries.next() {
-        if entry.len() < 4 {
+        let raw_bytes = entry.as_bytes();
+        if raw_bytes.len() < 4
+            || !raw_bytes[0].is_ascii()
+            || !raw_bytes[1].is_ascii()
+            || raw_bytes[2] != b' '
+        {
             continue;
         }
         let status = &entry[..2];
@@ -447,6 +509,12 @@ pub fn parse_porcelain_z(raw: &str) -> WorkingTreeChanges {
         }
 
         let bytes = status.as_bytes();
+        let is_unmerged = bytes[0] == b'U' || bytes[1] == b'U' || matches!(status, "AA" | "DD");
+        if is_unmerged {
+            changes.unmerged.push(path);
+            continue;
+        }
+
         let is_rename_or_copy = matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C');
 
         if is_rename_or_copy {
@@ -507,5 +575,25 @@ mod tests {
 
         let restored = "user.name GlobalAlice\nuser.name LocalBob\nuser.email bob@example.com\n";
         assert_eq!(parse_git_identity_output(restored), (true, true));
+    }
+
+    #[test]
+    fn porcelain_parser_detects_unmerged_conflicts_and_handles_malformed_utf8_safely() {
+        let raw = concat!(
+            "UU 冲突文件.md\0",
+            "AA 双方新增.md\0",
+            "DD 双方删除.md\0",
+            "AU 本地新增.md\0",
+            "UA 远端新增.md\0",
+            "DU 本地删除.md\0",
+            "UD 远端删除.md\0",
+            "中文非状态行\0",
+        );
+        let changes = parse_porcelain_z(raw);
+        assert!(changes.has_unmerged());
+        assert_eq!(changes.unmerged.len(), 7);
+        assert!(changes.added.is_empty());
+        assert!(changes.modified.is_empty());
+        assert!(changes.deleted.is_empty());
     }
 }

@@ -568,3 +568,161 @@ fn real_git_offline_commit_then_reconnect_pushes_linearly_without_duplicate_comm
     let merges = git_cmd(&remote, &["rev-list", "--merges", "refs/heads/main"]);
     assert!(merges.trim().is_empty());
 }
+
+#[test]
+fn real_git_unborn_local_fast_forwards_from_existing_remote() {
+    let ws = TempWorkspace::new("unborn-ff");
+    let remote = ws.path("remote.git");
+    let dev_a = ws.path("device-a");
+    let dev_b = ws.path("device-b");
+
+    init_bare_remote(&remote);
+    init_local_repo(&dev_a, &remote, "Alice", "alice@example.com");
+    fs::write(dev_a.join("welcome.md"), "hello from remote\n").expect("write welcome");
+
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+    let adapter_a = GitCliAdapter::new(&dev_a, Duration::from_secs(15));
+    let cfg_a = make_repo_cfg("notes", &dev_a);
+    assert_eq!(
+        execute_linear_sync(
+            &adapter_a,
+            &SyncContext {
+                repo: &cfg_a,
+                safety: &safety,
+                machine_name: "DeviceA",
+                commit_template: None,
+                include_commit_body: true,
+                clock: make_clock(),
+                allow_auto_commit: true,
+            },
+        )
+        .status,
+        RepoStatusKind::Synced
+    );
+
+    // Device B has an initialized unborn `main` pointing to the remote with 0 local commits.
+    init_local_repo(&dev_b, &remote, "Bob", "bob@example.com");
+    let adapter_b = GitCliAdapter::new(&dev_b, Duration::from_secs(15));
+    let cfg_b = make_repo_cfg("notes", &dev_b);
+    let out_b = execute_linear_sync(
+        &adapter_b,
+        &SyncContext {
+            repo: &cfg_b,
+            safety: &safety,
+            machine_name: "DeviceB",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: false,
+        },
+    );
+    assert_eq!(out_b.status, RepoStatusKind::Synced);
+    assert!(dev_b.join("welcome.md").exists());
+}
+
+#[test]
+fn real_git_rejects_subdirectory_and_bare_repo_in_inspect() {
+    let ws = TempWorkspace::new("toplevel-guard");
+    let remote = ws.path("remote.git");
+    let local = ws.path("monorepo");
+    let sub = local.join("notes-subdir");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+    fs::create_dir_all(&sub).expect("create subdir");
+
+    let root_info = GitCliAdapter::new(&local, Duration::from_secs(15))
+        .inspect()
+        .expect("inspect root");
+    assert!(root_info.is_git_repo);
+
+    let sub_info = GitCliAdapter::new(&sub, Duration::from_secs(15))
+        .inspect()
+        .expect("inspect subdir");
+    assert!(
+        !sub_info.is_git_repo,
+        "subdirectory of parent repo must not be accepted as a standalone repo"
+    );
+
+    let bare_info = GitCliAdapter::new(&remote, Duration::from_secs(15))
+        .inspect()
+        .expect("inspect bare");
+    assert!(
+        !bare_info.is_git_repo,
+        "bare repository must not be accepted as a working-tree repo"
+    );
+}
+
+#[test]
+fn real_git_stash_conflict_unmerged_index_never_auto_commits() {
+    let ws = TempWorkspace::new("stash-uu");
+    let remote = ws.path("remote.git");
+    let local = ws.path("device-a");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+    fs::write(local.join("shared.md"), "line 1\n").expect("write base");
+
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+    let cfg = make_repo_cfg("notes", &local);
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+    assert_eq!(
+        execute_linear_sync(
+            &adapter,
+            &SyncContext {
+                repo: &cfg,
+                safety: &safety,
+                machine_name: "DeviceA",
+                commit_template: None,
+                include_commit_body: true,
+                clock: make_clock(),
+                allow_auto_commit: true,
+            },
+        )
+        .status,
+        RepoStatusKind::Synced
+    );
+
+    // Create a stash conflict (`UU` unmerged index entry with NO MERGE_HEAD / REBASE_HEAD).
+    fs::write(local.join("shared.md"), "stash edit\n").expect("write stash edit");
+    git_cmd(&local, &["stash", "push", "-m", "wip"]);
+    fs::write(local.join("shared.md"), "committed edit\n").expect("write committed edit");
+    git_cmd(&local, &["add", "-A"]);
+    git_cmd(&local, &["commit", "-m", "commit conflicting line"]);
+    let _ = Command::new("git")
+        .current_dir(&local)
+        .args(["stash", "pop"])
+        .output();
+
+    assert!(
+        !adapter.is_in_broken_git_state(),
+        "stash conflict creates no *_HEAD marker; unmerged index parser must catch it"
+    );
+    let commits_before = git_cmd(&local, &["rev-list", "--count", "HEAD"]);
+
+    let outcome = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(outcome.status, RepoStatusKind::Conflict);
+    assert!(!outcome.committed);
+    assert_eq!(
+        git_cmd(&local, &["rev-list", "--count", "HEAD"]),
+        commits_before,
+        "conflict markers must never be auto-committed"
+    );
+}

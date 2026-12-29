@@ -14,8 +14,8 @@ pub trait GitPort: Send + Sync {
     fn has_local_commits(&self) -> Result<bool, GitError>;
     fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError>;
     fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError>;
-    fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError>;
-    fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError>;
+    fn merge_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError>;
+    fn rebase_onto_remote(&self, remote: &str, branch: &str) -> Result<(), GitError>;
     fn rebase_abort(&self) -> Result<(), GitError>;
     fn push(&self, remote: &str, branch: &str) -> Result<(), GitError>;
     fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError>;
