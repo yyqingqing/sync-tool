@@ -14,12 +14,12 @@ sync_on_lock = true
 sync_on_sleep_or_shutdown = true
 # 解锁/唤醒后自动对全仓库执行轻量拉取
 pull_on_unlock_or_wake = true
-# 本机标识（用于提交信息与冲突分支名；留空则自动读取系统主机名）
+# 本机标识（用于冲突备份分支名及可选 {{host}} 模板变量；默认提交标题不附带本机标识；留空则自动读取系统主机名）
 machine_name = "HomePC"
 # 可选：自定义 git.exe 绝对路径；留空默认使用系统 PATH 中的 git
 # git_path = "C:\\Program Files\\Git\\cmd\\git.exe"
-# 可选：全局提交标题模板，支持变量 {{host}} / {{date}} / {{time}} / {{count}} / {{summary}}
-# commit_message_template = "sync({{host}}): {{date}} {{summary}}"
+# 可选：全局提交标题模板，默认 "sync: {{summary}}"，支持变量 {{host}} / {{date}} / {{time}} / {{count}} / {{summary}}
+# commit_message_template = "sync: {{date}} {{summary}}"
 # 提交时是否在标题下方附带按类型分组的文件变更明细正文
 include_commit_body = true
 # 定点打卡（scheduled）策略在开机检测到残留改动且错过最近定点时，是否自动补打 1 次

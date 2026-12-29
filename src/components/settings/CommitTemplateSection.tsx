@@ -15,7 +15,7 @@ function renderTemplatePreview(
   machineName: string,
   includeBody: boolean,
 ): string {
-  const raw = template?.trim() ? template.trim() : "sync({{host}}): {{summary}}";
+  const raw = template?.trim() ? template.trim() : "sync: {{summary}}";
   const subject = raw
     .replaceAll("{{host}}", machineName)
     .replaceAll("{{date}}", "2026-12-29")
@@ -43,7 +43,7 @@ export function CommitTemplateSection({
   );
 
   const appendToken = (token: string) => {
-    const base = general.commit_message_template ?? "sync({{host}}): {{summary}}";
+    const base = general.commit_message_template ?? "sync: {{summary}}";
     onUpdate({ commit_message_template: `${base} ${token}`.trim() });
   };
 
@@ -56,7 +56,7 @@ export function CommitTemplateSection({
           <input
             type="text"
             value={general.commit_message_template ?? ""}
-            placeholder="sync({{host}}): {{summary}}"
+            placeholder="sync: {{summary}}"
             onChange={(e) => onUpdate({ commit_message_template: e.target.value || null })}
             className="mt-1 h-9 w-full rounded-lg border border-border bg-surface px-3 font-mono text-[13px] text-ink focus:border-accent focus:outline-none"
           />

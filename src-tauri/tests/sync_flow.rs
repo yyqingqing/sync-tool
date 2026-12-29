@@ -311,7 +311,7 @@ fn commit_first_and_push_on_clean_session_sync() {
     assert_eq!(
         git.calls(),
         vec![
-            "commit:sync(HomePC): 更新 笔记.md\n\n修改:\n- 笔记.md",
+            "commit:sync: 更新 笔记.md\n\n修改:\n- 笔记.md",
             "fetch:origin",
             "push:origin/main",
         ]
@@ -383,7 +383,7 @@ fn fetch_timeout_degrades_to_offline_pending_after_local_commit() {
     assert_eq!(
         git.calls(),
         vec![
-            "commit:sync(HomePC): 新增 离线笔记.md\n\n新增:\n- 离线笔记.md",
+            "commit:sync: 新增 离线笔记.md\n\n新增:\n- 离线笔记.md",
             "fetch:origin",
         ]
     );

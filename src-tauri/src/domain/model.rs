@@ -342,7 +342,7 @@ impl WorkingTreeChanges {
             .template
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("sync({{host}}): {{summary}}");
+            .unwrap_or("sync: {{summary}}");
 
         let rendered = raw_template
             .replace("{{host}}", opts.machine_name)
@@ -358,7 +358,7 @@ impl WorkingTreeChanges {
             .collect::<Vec<_>>()
             .join(" ");
         let subject = if subject.is_empty() {
-            format!("sync({}): {summary}", opts.machine_name)
+            format!("sync: {summary}")
         } else {
             subject
         };
@@ -413,7 +413,8 @@ mod tests {
             ..Default::default()
         };
         let msg = changes.build_commit_message("HomePC");
-        assert!(msg.starts_with("sync(HomePC): 更新 笔记/架构.md"));
+        assert!(msg.starts_with("sync: 更新 笔记/架构.md"));
+        assert!(!msg.contains("HomePC"));
         assert!(msg.contains("- 笔记/架构.md"));
     }
 
@@ -426,7 +427,8 @@ mod tests {
             ..Default::default()
         };
         let msg = changes.build_commit_message("HomePC");
-        assert!(msg.starts_with("sync(HomePC): 汇总 3 处变更（+1 ~1 -1）"));
+        assert!(msg.starts_with("sync: 汇总 3 处变更（+1 ~1 -1）"));
+        assert!(!msg.contains("HomePC"));
         assert!(msg.contains("新增:\n- 1-4 传输与熔断.md"));
         assert!(msg.contains("删除:\n- 旧草稿.md"));
     }
