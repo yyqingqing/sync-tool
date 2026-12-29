@@ -1,0 +1,374 @@
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use tracing::info;
+
+use crate::app::config::GeneralConfig;
+use crate::app::manager::{RepoCommand, RepoManager};
+
+/// Windows session & power lifecycle events that drive editor-agnostic syncing,
+/// plus single-instance wakeup requests to show the main dashboard window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemEvent {
+    SessionLock,
+    SessionUnlock,
+    Suspend,
+    Resume,
+    Shutdown,
+    ShowMainWindow,
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::ptr;
+    use std::sync::Mutex;
+
+    use anyhow::{Result, bail};
+    use crossbeam_channel::Sender;
+    use tracing::warn;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+        MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
+        TranslateMessage, WM_DESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE,
+        WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    };
+
+    use super::SystemEvent;
+
+    const WINDOW_CLASS_NAME: &str = "SyncToolHiddenEventWindow\0";
+    pub const WM_APP_QUIT: u32 = 0x8002;
+    pub const WM_APP_SHOW_MAIN: u32 = 0x8003;
+
+    /// Active lifecycle event sender cleared on `SystemEventWindow::drop` so bridge threads exit cleanly.
+    static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
+
+    /// Thread-safe handle used to stop the dedicated hidden Win32 lifecycle event loop on exit.
+    #[derive(Clone, Copy, Debug)]
+    pub struct WindowHandle(isize);
+
+    impl WindowHandle {
+        pub fn post_quit(self) {
+            if self.0 != 0 {
+                // SAFETY: `PostMessageW` is documented thread-safe. `SystemEventWindow` lives for
+                // the entire duration of the dedicated lifecycle thread and is only destroyed after
+                // `WM_APP_QUIT` breaks the message loop.
+                unsafe {
+                    PostMessageW(self.0 as HWND, WM_APP_QUIT, 0, 0);
+                }
+            }
+        }
+    }
+
+    /// Notify an already-running `sync-tool` instance to open or focus its management window.
+    pub fn signal_existing_instance_show_main() -> bool {
+        let class_name: Vec<u16> = WINDOW_CLASS_NAME.encode_utf16().collect();
+        // SAFETY: `class_name` is null-terminated UTF-16 valid for the call; `FindWindowW` returns
+        // a valid HWND or null, and `PostMessageW` safely ignores invalid/closing handles.
+        unsafe {
+            let hwnd = FindWindowW(class_name.as_ptr(), ptr::null());
+            if hwnd.is_null() {
+                return false;
+            }
+            PostMessageW(hwnd, WM_APP_SHOW_MAIN, 0, 0) != 0
+        }
+    }
+
+    /// Invisible top-level window (NOT `HWND_MESSAGE`) required by Windows to receive
+    /// `WM_POWERBROADCAST`, `WM_QUERYENDSESSION`, and `WM_WTSSESSION_CHANGE` broadcasts.
+    pub struct SystemEventWindow {
+        hwnd: HWND,
+    }
+
+    impl SystemEventWindow {
+        pub fn create(tx: Sender<SystemEvent>) -> Result<Self> {
+            if let Ok(mut slot) = EVENT_TX.lock() {
+                *slot = Some(tx);
+            }
+
+            let class_name: Vec<u16> = WINDOW_CLASS_NAME.encode_utf16().collect();
+            let title: Vec<u16> = "sync-tool-lifecycle\0".encode_utf16().collect();
+
+            // SAFETY: Null module name returns the current executable's HINSTANCE.
+            let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: ptr::null_mut(),
+                hCursor: ptr::null_mut(),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+
+            // SAFETY: `wc` points to valid UTF-16 `class_name` and a valid `wnd_proc` function;
+            // duplicate registration returns 0 with `ERROR_CLASS_ALREADY_EXISTS` and is harmless.
+            unsafe {
+                RegisterClassW(&wc);
+            }
+
+            // SAFETY: Both UTF-16 strings are null-terminated and valid for the duration of the call.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinstance,
+                    ptr::null(),
+                )
+            };
+
+            if hwnd.is_null() {
+                if let Ok(mut slot) = EVENT_TX.lock() {
+                    *slot = None;
+                }
+                bail!("创建 Windows 隐藏生命周期监听窗口失败");
+            }
+
+            // SAFETY: `hwnd` is a valid top-level window created on this thread.
+            let registered =
+                unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
+            if registered == 0 {
+                warn!("WTSRegisterSessionNotification 注册失败，锁屏/解锁事件可能无法触发");
+            }
+
+            Ok(Self { hwnd })
+        }
+
+        pub fn handle(&self) -> WindowHandle {
+            WindowHandle(self.hwnd as isize)
+        }
+
+        pub fn run_message_loop(&self) {
+            // SAFETY: `MSG` is a plain Win32 C struct where all-zero initialization is valid.
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: Standard Win32 thread message loop blocking in kernel at 0% idle CPU.
+            while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+                if msg.message == WM_APP_QUIT {
+                    break;
+                }
+                if msg.message == WM_APP_SHOW_MAIN {
+                    emit_event(SystemEvent::ShowMainWindow);
+                    continue;
+                }
+                // SAFETY: `msg` was populated by `GetMessageW` above.
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+
+    impl Drop for SystemEventWindow {
+        fn drop(&mut self) {
+            if !self.hwnd.is_null() {
+                // SAFETY: `self.hwnd` was registered and created on this exact thread and is destroyed once.
+                unsafe {
+                    WTSUnRegisterSessionNotification(self.hwnd);
+                    DestroyWindow(self.hwnd);
+                }
+            }
+            if let Ok(mut slot) = EVENT_TX.lock() {
+                *slot = None;
+            }
+        }
+    }
+
+    fn emit_event(evt: SystemEvent) {
+        if let Ok(slot) = EVENT_TX.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.send(evt);
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_WTSSESSION_CHANGE => {
+                match wparam as u32 {
+                    WTS_SESSION_LOCK => emit_event(SystemEvent::SessionLock),
+                    WTS_SESSION_UNLOCK => emit_event(SystemEvent::SessionUnlock),
+                    _ => {}
+                }
+                0
+            }
+            WM_POWERBROADCAST => {
+                match wparam as u32 {
+                    PBT_APMSUSPEND => emit_event(SystemEvent::Suspend),
+                    PBT_APMRESUMEAUTOMATIC => emit_event(SystemEvent::Resume),
+                    _ => {}
+                }
+                1
+            }
+            WM_QUERYENDSESSION => {
+                emit_event(SystemEvent::Shutdown);
+                1
+            }
+            WM_APP_SHOW_MAIN => {
+                emit_event(SystemEvent::ShowMainWindow);
+                0
+            }
+            WM_DESTROY => {
+                // SAFETY: Signals the current lifecycle thread's `GetMessageW` loop to terminate.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            // SAFETY: Forwards unhandled messages to the default Win32 window procedure.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use anyhow::Result;
+    use crossbeam_channel::Sender;
+
+    use super::SystemEvent;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct WindowHandle;
+
+    impl WindowHandle {
+        pub fn post_quit(self) {}
+    }
+
+    pub fn signal_existing_instance_show_main() -> bool {
+        false
+    }
+
+    pub struct SystemEventWindow;
+
+    impl SystemEventWindow {
+        pub fn create(_tx: Sender<SystemEvent>) -> Result<Self> {
+            Ok(Self)
+        }
+
+        pub fn handle(&self) -> WindowHandle {
+            WindowHandle
+        }
+
+        pub fn run_message_loop(&self) {}
+    }
+}
+
+pub use imp::{SystemEventWindow, WindowHandle, signal_existing_instance_show_main};
+
+/// Owns the dedicated Win32 hidden lifecycle message-loop thread and joins it cleanly on shutdown.
+pub struct SystemEventLoopHandle {
+    window_handle: WindowHandle,
+    loop_thread: Option<JoinHandle<()>>,
+    bridge_thread: Option<JoinHandle<()>>,
+}
+
+impl SystemEventLoopHandle {
+    pub fn attach_bridge(&mut self, bridge_thread: JoinHandle<()>) {
+        self.bridge_thread = Some(bridge_thread);
+    }
+
+    pub fn stop_and_join(mut self) {
+        self.window_handle.post_quit();
+        if let Some(handle) = self.loop_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.bridge_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawn a dedicated Win32 message-loop thread hosting the invisible top-level event window
+/// so it coexists cleanly with Tauri's main UI event loop at 0% idle CPU.
+pub fn spawn_system_event_loop() -> Result<(SystemEventLoopHandle, Receiver<SystemEvent>)> {
+    let (evt_tx, evt_rx): (Sender<SystemEvent>, Receiver<SystemEvent>) = unbounded();
+    let (ready_tx, ready_rx) = bounded::<Result<WindowHandle>>(1);
+
+    let loop_thread = std::thread::Builder::new()
+        .name("win-lifecycle-events".into())
+        .spawn(move || match SystemEventWindow::create(evt_tx) {
+            Ok(window) => {
+                let handle = window.handle();
+                let _ = ready_tx.send(Ok(handle));
+                window.run_message_loop();
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+            }
+        })
+        .context("无法启动 Windows 生命周期监听线程")?;
+
+    let window_handle = ready_rx
+        .recv()
+        .context("等待 Windows 生命周期监听窗口初始化失败")??;
+
+    Ok((
+        SystemEventLoopHandle {
+            window_handle,
+            loop_thread: Some(loop_thread),
+            bridge_thread: None,
+        },
+        evt_rx,
+    ))
+}
+
+/// Bridge Windows lock/unlock/sleep/wake/shutdown and single-instance wakeup events.
+pub fn spawn_lifecycle_bridge(
+    rx: Receiver<SystemEvent>,
+    manager: Arc<RepoManager>,
+    general: Arc<RwLock<GeneralConfig>>,
+    on_show_main: Arc<dyn Fn() + Send + Sync>,
+) -> Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("sys-events".into())
+        .spawn(move || {
+            while let Ok(evt) = rx.recv() {
+                info!(event = ?evt, "收到系统生命周期事件");
+                if evt == SystemEvent::ShowMainWindow {
+                    on_show_main();
+                    continue;
+                }
+                let flags = general.read().map(|g| g.clone()).unwrap_or_default();
+                match evt {
+                    SystemEvent::SessionLock if flags.sync_on_lock => {
+                        manager.broadcast(RepoCommand::SessionFlush);
+                    }
+                    SystemEvent::Suspend | SystemEvent::Shutdown
+                        if flags.sync_on_sleep_or_shutdown =>
+                    {
+                        manager.broadcast(RepoCommand::SessionFlush);
+                    }
+                    SystemEvent::SessionUnlock | SystemEvent::Resume
+                        if flags.pull_on_unlock_or_wake =>
+                    {
+                        manager.broadcast(RepoCommand::BackgroundPoll);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .context("无法启动系统事件处理线程")
+}

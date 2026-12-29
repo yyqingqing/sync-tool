@@ -1,14 +1,21 @@
 # Rust build artifacts
 /target/
+/src-tauri/target/
+/src-tauri/gen/
 **/*.rs.bk
+
+# Frontend dependencies & build outputs
+/node_modules/
+/dist/
 
 # Local docs, AI temporary workspace, and Agent rules (excluded from Git)
 /docs/
 /.ai-tmp/
 /AGENTS.md
 
-# Local runtime config & logs (keep config.example.toml tracked)
+# Local runtime config, state ledger & logs (keep config.example.toml tracked)
 config.toml
+state.toml
 *.log
 logs/
 
