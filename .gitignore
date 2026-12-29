@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local docs, AI temporary workspace, and Agent rules (excluded from Git)
+/docs/
+/.ai-tmp/
+/AGENTS.md
+
+# Local runtime config & logs (keep config.example.toml tracked)
+config.toml
+*.log
+logs/
+
+# OS & editor junk
+Thumbs.db
+desktop.ini
+.DS_Store
+*.tmp
+~$*
+.vscode/
+.idea/

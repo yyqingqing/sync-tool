@@ -1,0 +1,46 @@
+[package]
+name = "sync-tool"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight native Windows system tray tool for multi-repository linear Git auto-sync"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+crossbeam-channel = "0.5"
+directories = "6.0"
+jiff = "1.1"
+notify = "9.0"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "1.2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tray-icon = "0.29"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+

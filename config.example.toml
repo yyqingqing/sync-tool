@@ -1,0 +1,67 @@
+# sync-tool 示例配置文件
+#
+# 默认加载路径：%APPDATA%\sync-tool\config.toml
+# 也可通过命令行指定：sync-tool.exe --config C:\path\to\config.toml
+
+[general]
+# 后台轻量 git fetch 巡检间隔（秒），拉取不产生任何提交
+poll_interval_seconds = 300
+# 单条 git 网络命令超时上限（秒）
+git_timeout_seconds = 30
+# Windows 锁屏时立即对有改动的仓库执行会话收尾同步
+sync_on_lock = true
+# Windows 休眠/关机前执行收尾同步
+sync_on_sleep_or_shutdown = true
+# 解锁/唤醒后自动对全仓库执行轻量拉取
+pull_on_unlock_or_wake = true
+# 本机标识（用于提交信息与冲突分支名；留空则自动读取系统主机名）
+machine_name = "HomePC"
+# [M2 规划] 可选自定义提交标题模板与错过定点补账开关（设计见 docs/架构与设计方案.md）
+# commit_message_template = "sync({{host}}): {{date}} {{summary}}"
+# catch_up_missed_schedule = true
+
+[safety]
+# 单文件大小上限（MB），超出则触发熔断暂停自动提交
+max_file_size_mb = 50
+# 单次提交最大删除文件数，超出则触发熔断防止误删直推
+max_delete_count_per_commit = 10
+# 文件监听忽略规则（不会触发变更计时）
+ignore_patterns = [
+    ".git",
+    "Thumbs.db",
+    "desktop.ini",
+    "*.tmp",
+    "~$*",
+    ".DS_Store",
+]
+
+# 仓库 1：日常笔记库 —— 停笔打包（默认推荐，线性历史不打叉）
+[[repos]]
+name = "note-2027"
+path = "C:\\Users\\Administrator\\Desktop\\note"
+remote = "origin"
+branch = "main"
+strategy = "session"              # 可选：session | scheduled | assist
+idle_commit_minutes = 25          # 停笔静默 25 分钟后打包提交
+max_session_minutes = 120         # 连续编辑满 2 小时兜底提交一次
+conflict_strategy = "backup_branch" # 可选：backup_branch | pause
+
+# 仓库 2：归档知识库 —— 定点打卡（固定时间统一打包）
+# [[repos]]
+# name = "archive-kb"
+# path = "D:\\Notes\\archive-kb"
+# remote = "origin"
+# branch = "main"
+# strategy = "scheduled"
+# schedule_times = ["12:00", "18:00", "23:00"]
+# conflict_strategy = "backup_branch"
+
+# 仓库 3：重要文档 / 代码库 —— 只帮拉推、绝不代提交
+# [[repos]]
+# name = "important-docs"
+# path = "E:\\Projects\\important-docs"
+# remote = "origin"
+# branch = "main"
+# strategy = "assist"
+# remind_dirty_minutes = 60
+# conflict_strategy = "pause"
