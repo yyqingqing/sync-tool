@@ -8,7 +8,7 @@
 
 - **关窗销毁 WebView + 轻量托盘常驻**：关闭主管理窗口时真正销毁 `WebviewWindow`（释放全部 WebView2 渲染子进程内存），仅留系统托盘与 Rust 同步核心常驻（目标后台常驻内存 **15 ~ 25 MB**，空闲 CPU < 0.1%）；左键点托盘或再次双击程序可秒速按需重建窗口。
 - **可视化零手改配置**：提供仓库总览卡片、添加/编辑仓库弹窗（Windows 原生文件夹选择 + 自动探测 Git 分支/远端/提交身份）、全局与安全设置页（含 Commit 模板实时预览）与实时日志页，保存即原子写入 `config.toml` 并全链路热重载。
-- **编辑器无关 + Windows 生命周期驱动**：通过原生文件系统监控（`notify`）与独立线程上的 Win32 隐藏消息窗口监听锁屏/解锁、休眠/唤醒与关机/注销广播。
+- **编辑器无关 + Windows 生命周期与系统集成**：通过原生文件系统监控（`notify`）与独立线程上的 Win32 隐藏消息窗口监听锁屏/解锁、休眠/唤醒与关机/注销广播；关机（≤ 4 秒，附原生 `ShutdownBlockReason` 提示）与休眠（≤ 1.8 秒）提供限时收尾保护；支持用户级免管理员开机自启（自动附带 `--minimized`）与去重防刷屏的 Windows 原生系统通知。
 - **三种无打叉低频提交策略**（按仓库独立配置）：
   - `session`（停笔打包，默认）：停笔静默 20~30 分钟 / 连续写满 2 小时 / 锁屏或关机时汇总为 1 条提交推送（日均 2~4 条）。
   - `scheduled`（定点打卡）：仅在设定时刻（如 `12:00 / 18:00 / 23:00`）+ 关机前汇总提交 1 次，并支持跨重启补打错过定点。
@@ -31,10 +31,13 @@
    ```powershell
    pnpm tauri dev
    ```
-4. 构建 Release 可执行产物：
+4. 一键构建发布产物（自动过门禁，产出中文免 UAC NSIS 安装包 + 绿色单文件 `sync-tool.exe` 与 SHA-256）：
    ```powershell
-   pnpm tauri build --no-bundle
+   .\scripts\build-release.ps1
+   # 仅构建绿色单文件版：
+   .\scripts\build-release.ps1 -PortableOnly
    ```
+   > 提示：Windows 10/11 原生系统通知依赖开始菜单快捷方式注册的应用标识（AUMID），建议优先使用 NSIS 安装版获得完整通知支持；绿色单文件版在未安装环境下可能被系统抑制弹窗通知。
 5. 常用启动参数：
    ```powershell
    .\src-tauri\target\release\sync-tool.exe --check-config

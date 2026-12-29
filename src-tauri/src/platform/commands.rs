@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
 use tracing::{error, info};
 
 use crate::app::config::{AppConfig, GeneralConfig};
@@ -15,6 +16,7 @@ use crate::domain::ports::UiWakePort;
 use crate::infra::git_cli::GitCliAdapter;
 use crate::infra::logging::LogRingBuffer;
 use crate::infra::watcher::RepoWatchers;
+use crate::platform::notifications::TauriNotifier;
 use crate::platform::tray::{MAIN_WINDOW_LABEL, TrayState, open_with_shell};
 use crate::platform::win_events::SystemEventLoopHandle;
 
@@ -86,6 +88,7 @@ pub struct AppState {
     pub manager: Arc<RepoManager>,
     pub watchers: Mutex<Option<RepoWatchers>>,
     pub log_ring: LogRingBuffer,
+    pub notifier: Arc<TauriNotifier>,
     pub tray: Mutex<TrayState>,
     pub config_op_lock: Mutex<()>,
     pub runtime_handles: Mutex<Option<RuntimeHandles>>,
@@ -427,6 +430,48 @@ pub async fn open_managed_path(app: AppHandle, target: ManagedPathTarget) -> Res
     })
     .await
     .map_err(|err| ApiError::new("INTERNAL_ERROR", format!("打开路径后台任务异常: {err}")))?
+}
+
+#[tauri::command]
+pub async fn get_autostart_enabled(app: AppHandle) -> Result<bool, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.autolaunch()
+            .is_enabled()
+            .map_err(|err| ApiError::new("AUTOSTART_ERROR", format!("读取开机自启状态失败: {err}")))
+    })
+    .await
+    .map_err(|err| ApiError::new("INTERNAL_ERROR", format!("读取自启后台任务异常: {err}")))?
+}
+
+#[tauri::command]
+pub async fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.autolaunch();
+        let op = if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
+        };
+        op.map_err(|err| ApiError::new("AUTOSTART_ERROR", format!("更新开机自启设置失败: {err}")))?;
+        manager
+            .is_enabled()
+            .map_err(|err| ApiError::new("AUTOSTART_ERROR", format!("核验开机自启状态失败: {err}")))
+    })
+    .await
+    .map_err(|err| ApiError::new("INTERNAL_ERROR", format!("设置自启后台任务异常: {err}")))?
+}
+
+#[tauri::command]
+pub async fn send_test_notification(app: AppHandle) -> Result<(), ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .notifier
+            .send_test()
+            .map_err(|msg| ApiError::new("NOTIFICATION_ERROR", msg))
+    })
+    .await
+    .map_err(|err| ApiError::new("INTERNAL_ERROR", format!("测试通知后台任务异常: {err}")))?
 }
 
 fn ensure_repo_exists(config: &AppConfig, name: &str) -> Result<(), ApiError> {

@@ -47,6 +47,7 @@ export interface GeneralConfig {
   commit_message_template: string | null;
   include_commit_body: boolean;
   catch_up_missed_schedule: boolean;
+  notifications_enabled: boolean;
 }
 
 export interface SafetyConfig {

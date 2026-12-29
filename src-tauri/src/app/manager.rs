@@ -10,14 +10,32 @@ use tracing::{error, info, warn};
 use crate::app::config::{AppConfig, GeneralConfig, RepoConfig};
 use crate::app::sync_service::{SyncContext, execute_linear_sync};
 use crate::domain::model::{
-    AppStateLedger, RepoPersistedState, RepoStatusKind, RepoStatusSnapshot,
+    AlertKind, AppStateLedger, RepoPersistedState, RepoStatusKind, RepoStatusSnapshot, UserAlert,
 };
-use crate::domain::ports::{GitPort, StateStorePort, UiWakePort};
+use crate::domain::ports::{
+    GitPort, NoopNotificationPort, NotificationPort, StateStorePort, UiWakePort,
+};
 use crate::domain::safety::SafetyRules;
 use crate::domain::strategy::{ClockSnapshot, StrategyAction, StrategyTracker};
 
 /// Factory creating a `GitPort` adapter for a managed repository.
 pub type GitFactory = Arc<dyn Fn(&RepoConfig, &GeneralConfig) -> Arc<dyn GitPort> + Send + Sync>;
+
+/// Bundled outbound ports injected into `RepoManager`.
+pub struct ManagerPorts {
+    pub git_factory: GitFactory,
+    pub state_store: Arc<dyn StateStorePort>,
+    pub ui_wake: Arc<dyn UiWakePort>,
+    pub notifier: Arc<dyn NotificationPort>,
+}
+
+/// Summary returned by [`RepoManager::flush_dirty_with_timeout`] during power/shutdown transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushReport {
+    pub total: usize,
+    pub completed: usize,
+    pub timed_out: usize,
+}
 
 /// Payload bundled for in-band hot-reload updates without bloating `RepoCommand`.
 #[derive(Clone)]
@@ -36,6 +54,10 @@ pub enum RepoCommand {
     StrategyTick(ClockSnapshot),
     BackgroundPoll,
     SessionFlush,
+    PowerFlushWithAck {
+        ack: Sender<()>,
+        cancelled: Arc<AtomicBool>,
+    },
     ManualSync,
     SetPaused(bool),
     UpdateRuntime(Box<RuntimeUpdate>),
@@ -54,6 +76,12 @@ impl SchedulerHandle {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for SchedulerHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.try_send(());
     }
 }
 
@@ -81,6 +109,7 @@ pub struct RepoManager {
     state_store: Arc<dyn StateStorePort>,
     git_factory: GitFactory,
     ui_wake: Arc<dyn UiWakePort>,
+    notifier: Arc<dyn NotificationPort>,
     poll_interval_secs: Arc<AtomicU64>,
 }
 
@@ -91,11 +120,14 @@ impl RepoManager {
         state_store: Arc<dyn StateStorePort>,
         ui_wake: Arc<dyn UiWakePort>,
     ) -> Self {
-        Self::start_with_clock(
+        Self::start_with_ports(
             config,
-            git_factory,
-            state_store,
-            ui_wake,
+            ManagerPorts {
+                git_factory,
+                state_store,
+                ui_wake,
+                notifier: Arc::new(NoopNotificationPort),
+            },
             ClockSnapshot::current(),
         )
     }
@@ -107,7 +139,24 @@ impl RepoManager {
         ui_wake: Arc<dyn UiWakePort>,
         startup_clock: ClockSnapshot,
     ) -> Self {
-        let initial_ledger = match state_store.load() {
+        Self::start_with_ports(
+            config,
+            ManagerPorts {
+                git_factory,
+                state_store,
+                ui_wake,
+                notifier: Arc::new(NoopNotificationPort),
+            },
+            startup_clock,
+        )
+    }
+
+    pub fn start_with_ports(
+        config: &AppConfig,
+        ports: ManagerPorts,
+        startup_clock: ClockSnapshot,
+    ) -> Self {
+        let initial_ledger = match ports.state_store.load() {
             Ok(l) => l,
             Err(err) => {
                 warn!(error = %err, "加载 state.toml 失败，将使用空状态账本继续启动");
@@ -129,9 +178,10 @@ impl RepoManager {
             }),
             snapshots,
             ledger,
-            state_store,
-            git_factory,
-            ui_wake,
+            state_store: ports.state_store,
+            git_factory: ports.git_factory,
+            ui_wake: ports.ui_wake,
+            notifier: ports.notifier,
             poll_interval_secs,
         };
 
@@ -218,6 +268,7 @@ impl RepoManager {
             ledger: Arc::clone(&self.ledger),
             state_store: Arc::clone(&self.state_store),
             ui_wake: Arc::clone(&self.ui_wake),
+            notifier: Arc::clone(&self.notifier),
         };
 
         let thread_name = format!("repo-{}", repo.name);
@@ -337,6 +388,9 @@ impl RepoManager {
         }
         if !removed_names.is_empty() {
             self.prune_ledger_entries(&removed_names);
+            for name in &removed_names {
+                self.notifier.clear_repo_alert(name);
+            }
         }
         self.ui_wake.post_refresh();
     }
@@ -381,6 +435,89 @@ impl RepoManager {
             for worker in st.workers.values() {
                 let _ = worker.tx.send(cmd.clone());
             }
+        }
+    }
+
+    /// Fast, non-blocking check whether any unpaused repository currently has pending flush work
+    /// (dirty local edits or unpushed offline commits) for sleep/shutdown protection.
+    pub fn has_pending_flush_work(&self) -> bool {
+        let Ok(st) = self.state.lock() else {
+            return false;
+        };
+        let Ok(snaps) = self.snapshots.lock() else {
+            return false;
+        };
+        st.workers.iter().any(|(name, worker)| {
+            let Some(snap) = snaps.get(name) else {
+                return false;
+            };
+            if snap.paused {
+                return false;
+            }
+            if snap.status == RepoStatusKind::OfflinePending {
+                return true;
+            }
+            if worker.config.strategy == crate::domain::model::CommitStrategy::Assist {
+                return false;
+            }
+            worker.pending_dirty.load(Ordering::Acquire)
+                || matches!(snap.status, RepoStatusKind::Dirty | RepoStatusKind::Syncing)
+        })
+    }
+
+    /// Dispatch a bounded power/shutdown flush across all repos and wait up to `timeout`.
+    /// Clean or paused repos acknowledge immediately without running Git or network calls;
+    /// any still-queued flushes after timeout are marked cancelled so they do not fire after wake.
+    pub fn flush_dirty_with_timeout(&self, timeout: Duration) -> FlushReport {
+        let senders: Vec<Sender<RepoCommand>> = match self.state.lock() {
+            Ok(st) => st.workers.values().map(|w| w.tx.clone()).collect(),
+            Err(_) => {
+                return FlushReport {
+                    total: 0,
+                    completed: 0,
+                    timed_out: 0,
+                };
+            }
+        };
+        if senders.is_empty() {
+            return FlushReport {
+                total: 0,
+                completed: 0,
+                timed_out: 0,
+            };
+        }
+
+        let (ack_tx, ack_rx) = bounded::<()>(senders.len());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut total = 0usize;
+        for tx in senders {
+            if tx
+                .send(RepoCommand::PowerFlushWithAck {
+                    ack: ack_tx.clone(),
+                    cancelled: Arc::clone(&cancelled),
+                })
+                .is_ok()
+            {
+                total += 1;
+            }
+        }
+        drop(ack_tx);
+
+        let deadline = Instant::now() + timeout;
+        let mut completed = 0usize;
+        while completed < total {
+            match ack_rx.recv_deadline(deadline) {
+                Ok(()) => completed += 1,
+                Err(_) => break,
+            }
+        }
+        if completed < total {
+            cancelled.store(true, Ordering::Release);
+        }
+        FlushReport {
+            total,
+            completed,
+            timed_out: total.saturating_sub(completed),
         }
     }
 
@@ -465,6 +602,17 @@ struct RepoWorker {
     ledger: Arc<Mutex<AppStateLedger>>,
     state_store: Arc<dyn StateStorePort>,
     ui_wake: Arc<dyn UiWakePort>,
+    notifier: Arc<dyn NotificationPort>,
+}
+
+struct AckOnDrop(Option<Sender<()>>);
+
+impl Drop for AckOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.try_send(());
+        }
+    }
 }
 
 impl RepoWorker {
@@ -498,6 +646,9 @@ impl RepoWorker {
                     }
                 }
                 RepoCommand::SessionFlush => self.handle_session_flush(),
+                RepoCommand::PowerFlushWithAck { ack, cancelled } => {
+                    self.handle_power_flush(ack, cancelled);
+                }
                 RepoCommand::ManualSync => self.handle_manual_sync(),
             }
         }
@@ -561,6 +712,7 @@ impl RepoWorker {
             entry.strategy = self.repo.strategy;
             entry.strategy_label = self.repo.strategy.display_name().to_string();
         }
+        self.notifier.clear_repo_alert(&self.repo.name);
         info!(repo = %self.repo.name, "已热更新仓库运行时配置（保留计时器状态）");
         self.ui_wake.post_refresh();
     }
@@ -577,6 +729,7 @@ impl RepoWorker {
             self.set_status(RepoStatusKind::Paused, reason, false);
         } else {
             self.pause_reason = None;
+            self.notifier.clear_repo_alert(&self.repo.name);
             self.update_ledger(|entry| {
                 entry.paused = false;
                 entry.pause_reason = None;
@@ -624,12 +777,15 @@ impl RepoWorker {
             StrategyAction::CommitAndSync => self.run_sync(true, clock),
             StrategyAction::PullOrPushManual => self.run_sync(false, clock),
             StrategyAction::RemindDirty => {
+                let detail = "存在未提交改动（只拉推模式，请手动提交）";
                 warn!(repo = %self.repo.name, "assist 策略：存在长期未提交改动，等待用户手动提交");
-                self.set_status(
-                    RepoStatusKind::Dirty,
-                    "存在未提交改动（只拉推模式，请手动提交）",
-                    false,
-                );
+                self.set_status(RepoStatusKind::Dirty, detail, false);
+                self.notifier.notify(&UserAlert {
+                    repo: self.repo.name.clone(),
+                    kind: AlertKind::RemindDirty,
+                    title: format!("sync-tool · {} 有未提交改动", self.repo.name),
+                    body: detail.to_string(),
+                });
             }
         }
     }
@@ -643,15 +799,56 @@ impl RepoWorker {
             StrategyAction::CommitAndSync => self.run_sync(true, clock),
             StrategyAction::PullOrPushManual => self.run_sync(false, clock),
             StrategyAction::RemindDirty => {
+                let detail = "离开前提醒：存在未提交改动（请手动提交）";
                 warn!(repo = %self.repo.name, "会话结束提醒：仓库存在未提交改动");
-                self.set_status(
-                    RepoStatusKind::Dirty,
-                    "离开前提醒：存在未提交改动（请手动提交）",
-                    false,
-                );
+                self.set_status(RepoStatusKind::Dirty, detail, false);
+                self.notifier.notify(&UserAlert {
+                    repo: self.repo.name.clone(),
+                    kind: AlertKind::RemindDirty,
+                    title: format!("sync-tool · {} 离开前未提交提醒", self.repo.name),
+                    body: detail.to_string(),
+                });
             }
             StrategyAction::None => {}
         }
+    }
+
+    /// Bounded sleep/shutdown flush: skips clean/paused repos with zero Git or network calls,
+    /// skips expired commands after timeout, and avoids popping toasts while powering off.
+    fn handle_power_flush(&mut self, ack: Sender<()>, cancelled: Arc<AtomicBool>) {
+        let _ack_guard = AckOnDrop(Some(ack));
+        if self.paused || cancelled.load(Ordering::Acquire) {
+            return;
+        }
+
+        let is_dirty = self.tracker.is_dirty();
+        let is_offline_pending = self.current_status() == Some(RepoStatusKind::OfflinePending);
+        if !is_dirty && !is_offline_pending {
+            return;
+        }
+
+        let clock = ClockSnapshot::current();
+        if is_dirty {
+            match self.tracker.on_session_flush(clock.now) {
+                StrategyAction::CommitAndSync => self.run_sync(true, clock),
+                StrategyAction::PullOrPushManual => self.run_sync(false, clock),
+                StrategyAction::RemindDirty => {
+                    let detail = "离开前提醒：存在未提交改动（请手动提交）";
+                    warn!(repo = %self.repo.name, "关机/休眠前检测到 assist 仓库存在未提交改动");
+                    self.set_status(RepoStatusKind::Dirty, detail, false);
+                }
+                StrategyAction::None => {}
+            }
+        } else if is_offline_pending {
+            self.run_sync(false, clock);
+        }
+    }
+
+    fn current_status(&self) -> Option<RepoStatusKind> {
+        self.snapshots
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&self.repo.name).map(|s| s.status))
     }
 
     fn handle_manual_sync(&mut self) {
@@ -663,6 +860,7 @@ impl RepoWorker {
                 entry.pause_reason = None;
             });
         }
+        self.notifier.clear_repo_alert(&self.repo.name);
         let allow_auto_commit =
             matches!(self.tracker.on_manual_sync(), StrategyAction::CommitAndSync);
         self.run_sync(allow_auto_commit, ClockSnapshot::current());
@@ -713,7 +911,15 @@ impl RepoWorker {
         }
 
         let record_sync_time = outcome.status == RepoStatusKind::Synced || outcome.committed;
-        self.set_status(outcome.status, outcome.detail, record_sync_time);
+        let status = outcome.status;
+        let detail = outcome.detail;
+        self.set_status(status, detail.clone(), record_sync_time);
+
+        if status == RepoStatusKind::Synced {
+            self.notifier.clear_repo_alert(&self.repo.name);
+        } else if let Some(alert) = build_status_alert(&self.repo.name, status, &detail) {
+            self.notifier.notify(&alert);
+        }
     }
 
     /// Serialize in-memory ledger mutation and atomic disk write under the same lock
@@ -747,4 +953,34 @@ impl RepoWorker {
         }
         self.ui_wake.post_refresh();
     }
+}
+
+fn build_status_alert(repo: &str, status: RepoStatusKind, detail: &str) -> Option<UserAlert> {
+    let (kind, title) = match status {
+        RepoStatusKind::Conflict => (
+            AlertKind::Conflict,
+            format!("sync-tool · {repo} 存在同步冲突"),
+        ),
+        RepoStatusKind::FuseTripped => (
+            AlertKind::FuseTripped,
+            format!("sync-tool · {repo} 触发安全熔断"),
+        ),
+        RepoStatusKind::NotReady => (
+            AlertKind::NotReady,
+            format!("sync-tool · {repo} 仓库未就绪"),
+        ),
+        RepoStatusKind::Error => (AlertKind::Error, format!("sync-tool · {repo} 同步异常")),
+        RepoStatusKind::Synced
+        | RepoStatusKind::Dirty
+        | RepoStatusKind::Syncing
+        | RepoStatusKind::OfflinePending
+        | RepoStatusKind::Paused => return None,
+    };
+
+    Some(UserAlert {
+        repo: repo.to_string(),
+        kind,
+        title,
+        body: detail.to_string(),
+    })
 }

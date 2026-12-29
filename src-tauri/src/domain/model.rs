@@ -236,6 +236,26 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// High-signal user alert categories eligible for native OS notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    Conflict,
+    FuseTripped,
+    NotReady,
+    Error,
+    RemindDirty,
+}
+
+/// Domain notification payload dispatched through `NotificationPort`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAlert {
+    pub repo: String,
+    pub kind: AlertKind,
+    pub title: String,
+    pub body: String,
+}
+
 /// Measured file size passed from infrastructure into pure domain safety checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSizeInfo {

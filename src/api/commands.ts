@@ -57,6 +57,18 @@ export function openManagedPath(target: ManagedPathTarget): Promise<void> {
   return invoke<void>("open_managed_path", { target });
 }
 
+export function getAutostartEnabled(): Promise<boolean> {
+  return invoke<boolean>("get_autostart_enabled");
+}
+
+export function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_autostart_enabled", { enabled });
+}
+
+export function sendTestNotification(): Promise<void> {
+  return invoke<void>("send_test_notification");
+}
+
 /** Open native Windows directory picker dialog for selecting a local Git repository folder. */
 export async function pickRepoDirectory(): Promise<string | null> {
   const selected = await open({

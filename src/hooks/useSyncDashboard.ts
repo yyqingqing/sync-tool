@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getAppConfig,
+  getAutostartEnabled,
   getRepoSnapshots,
   getRuntimeInfo,
   inspectRepoPath,
@@ -8,7 +9,9 @@ import {
   pickRepoDirectory,
   reloadConfigFromDisk,
   saveAppConfig,
+  sendTestNotification,
   setAllPaused,
+  setAutostartEnabled,
   setRepoPaused,
   syncAll,
   syncRepo,
@@ -34,6 +37,7 @@ export function useSyncDashboard() {
   const [snapshots, setSnapshots] = useState<RepoStatusSnapshot[]>([]);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
+  const [autostartEnabled, setAutostartEnabledState] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [toast, setToast] = useState<ToastNotice | null>(null);
@@ -75,12 +79,23 @@ export function useSyncDashboard() {
     let unlistenSnapshots: (() => void) | undefined;
     let unlistenConfig: (() => void) | undefined;
 
-    Promise.all([getRepoSnapshots(), getAppConfig(), getRuntimeInfo()])
-      .then(([snaps, cfg, info]) => {
+    Promise.all([
+      getRepoSnapshots(),
+      getAppConfig(),
+      getRuntimeInfo(),
+      getAutostartEnabled()
+        .then((enabled) => ({ enabled, error: null as unknown }))
+        .catch((err: unknown) => ({ enabled: false, error: err })),
+    ])
+      .then(([snaps, cfg, info, autostart]) => {
         if (disposed) return;
         setSnapshots(snaps);
         setConfig(cfg);
         setRuntimeInfo(info);
+        setAutostartEnabledState(autostart.enabled);
+        if (autostart.error !== null) {
+          showToast("error", `读取开机自启状态失败：${formatApiError(autostart.error)}`);
+        }
       })
       .catch((err: unknown) => {
         if (!disposed) {
@@ -199,8 +214,10 @@ export function useSyncDashboard() {
         async () => {
           const result = await saveAppConfig(nextConfig);
           const info = await getRuntimeInfo();
-          setConfig(result);
-          setRuntimeInfo(info);
+          if (mountedRef.current) {
+            setConfig(result);
+            setRuntimeInfo(info);
+          }
           return result;
         },
         successMsg,
@@ -260,6 +277,24 @@ export function useSyncDashboard() {
     [runAction],
   );
 
+  const handleToggleAutostart = useCallback(
+    async (enabled: boolean) => {
+      const next = await runAction("autostart", () => setAutostartEnabled(enabled));
+      if (!mountedRef.current || next === undefined) return;
+      setAutostartEnabledState(next);
+      if (next === enabled) {
+        showToast("success", enabled ? "已开启开机自动启动（静默驻留托盘）" : "已关闭开机自动启动");
+      } else {
+        showToast("error", "系统启动项状态未按预期生效，请检查 Windows 启动应用设置或安全软件拦截");
+      }
+    },
+    [runAction, showToast],
+  );
+
+  const handleSendTestNotification = useCallback(async () => {
+    await runAction("test-notification", () => sendTestNotification(), "已发送系统测试通知");
+  }, [runAction]);
+
   const handleInspectPath = useCallback(async (path: string): Promise<RepoInspection> => {
     try {
       return await inspectRepoPath(path);
@@ -281,6 +316,7 @@ export function useSyncDashboard() {
     snapshots,
     config,
     runtimeInfo,
+    autostartEnabled,
     loading,
     busyKeys,
     toast,
@@ -295,6 +331,8 @@ export function useSyncDashboard() {
     removeRepo: handleRemoveRepo,
     reloadFromDisk: handleReloadFromDisk,
     openPath: handleOpenPath,
+    toggleAutostart: handleToggleAutostart,
+    sendTestNotification: handleSendTestNotification,
     inspectPath: handleInspectPath,
     pickDirectory: handlePickDirectory,
   };

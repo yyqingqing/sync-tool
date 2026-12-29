@@ -1,6 +1,6 @@
 use crate::domain::error::{GitError, StateStoreError};
 use crate::domain::model::{
-    AppStateLedger, BranchDivergence, FileSizeInfo, RepoInspection, WorkingTreeChanges,
+    AppStateLedger, BranchDivergence, FileSizeInfo, RepoInspection, UserAlert, WorkingTreeChanges,
 };
 
 /// Outbound port abstracting all Git repository operations (implemented by `infra::git_cli`).
@@ -35,4 +35,19 @@ pub trait UiWakePort: Send + Sync {
 pub trait StateStorePort: Send + Sync {
     fn load(&self) -> Result<AppStateLedger, StateStoreError>;
     fn save(&self, ledger: &AppStateLedger) -> Result<(), StateStoreError>;
+}
+
+/// Outbound port delivering high-signal user notifications without coupling `app` to OS/Tauri APIs.
+pub trait NotificationPort: Send + Sync {
+    fn notify(&self, alert: &UserAlert);
+    fn clear_repo_alert(&self, repo: &str);
+}
+
+/// No-op notification adapter used by tests and headless invocations.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopNotificationPort;
+
+impl NotificationPort for NoopNotificationPort {
+    fn notify(&self, _alert: &UserAlert) {}
+    fn clear_repo_alert(&self, _repo: &str) {}
 }

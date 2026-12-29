@@ -48,6 +48,8 @@ pub struct GeneralConfig {
     pub include_commit_body: bool,
     /// Whether `scheduled` repos catch up the most recent missed slot on startup when dirty.
     pub catch_up_missed_schedule: bool,
+    /// Whether native OS notifications are enabled for high-signal alerts and assist reminders.
+    pub notifications_enabled: bool,
 }
 
 impl Default for GeneralConfig {
@@ -63,6 +65,7 @@ impl Default for GeneralConfig {
             commit_message_template: None,
             include_commit_body: true,
             catch_up_missed_schedule: true,
+            notifications_enabled: true,
         }
     }
 }

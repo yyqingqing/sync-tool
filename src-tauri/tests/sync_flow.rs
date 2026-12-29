@@ -980,3 +980,649 @@ fn m3_managed_path_whitelist_resolves_only_configured_targets() {
     .expect_err("unknown repo name must be rejected");
     assert_eq!(err.code, "NOT_FOUND");
 }
+
+#[test]
+fn m4_notifier_deduplicates_alerts_and_resets_after_recovery() {
+    use sync_tool::app::manager::ManagerPorts;
+    use sync_tool::domain::model::{AlertKind, UserAlert};
+    use sync_tool::domain::ports::NotificationPort;
+    use sync_tool::platform::notifications::AlertDeduplicator;
+
+    struct RecordingNotifier {
+        dedup: Mutex<AlertDeduplicator>,
+        emitted: Mutex<Vec<UserAlert>>,
+    }
+
+    impl NotificationPort for RecordingNotifier {
+        fn notify(&self, alert: &UserAlert) {
+            if self
+                .dedup
+                .lock()
+                .expect("dedup lock")
+                .should_emit(&alert.repo, alert.kind)
+            {
+                self.emitted.lock().expect("emit lock").push(alert.clone());
+            }
+        }
+
+        fn clear_repo_alert(&self, repo: &str) {
+            self.dedup.lock().expect("dedup lock").clear(repo);
+        }
+    }
+
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            path_exists: true,
+            is_git_repo: true,
+            current_branch: Some("dev".into()),
+            detached_head: false,
+            remotes: vec!["origin".into()],
+            has_user_name: true,
+            has_user_email: true,
+        },
+        ..Default::default()
+    }));
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+    let notifier = Arc::new(RecordingNotifier {
+        dedup: Mutex::new(AlertDeduplicator::default()),
+        emitted: Mutex::new(Vec::new()),
+    });
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![default_repo()],
+    };
+
+    let manager = RepoManager::start_with_ports(
+        &config,
+        ManagerPorts {
+            git_factory: factory,
+            state_store: Arc::new(MemoryStateStore::new(AppStateLedger::default())),
+            ui_wake: Arc::new(NoopWake),
+            notifier: Arc::clone(&notifier) as Arc<dyn NotificationPort>,
+        },
+        ClockSnapshot::current(),
+    );
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        notifier.emitted.lock().expect("emit lock").len() == 1
+    }));
+    assert_eq!(
+        notifier.emitted.lock().expect("emit lock")[0].kind,
+        AlertKind::NotReady
+    );
+
+    // Repeated background poll while still NotReady must NOT spam another notification.
+    manager.broadcast(RepoCommand::BackgroundPoll);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(notifier.emitted.lock().expect("emit lock").len(), 1);
+
+    // Explicit manual retry by user resets dedup so failure feedback is still surfaced.
+    manager.send_to("notes", RepoCommand::ManualSync);
+    assert!(wait_until(Duration::from_secs(2), || {
+        notifier.emitted.lock().expect("emit lock").len() == 2
+    }));
+
+    // Fix branch -> recovers to Synced -> clears dedup state.
+    git.state
+        .lock()
+        .expect("git lock")
+        .inspection
+        .current_branch = Some("main".into());
+    manager.broadcast(RepoCommand::BackgroundPoll);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Synced
+    }));
+
+    // Break branch again -> must emit a fresh alert because dedup was cleared on Synced.
+    git.state
+        .lock()
+        .expect("git lock")
+        .inspection
+        .current_branch = Some("feature".into());
+    manager.broadcast(RepoCommand::BackgroundPoll);
+    assert!(wait_until(Duration::from_secs(2), || {
+        notifier.emitted.lock().expect("emit lock").len() == 3
+    }));
+
+    manager.shutdown_and_join();
+}
+
+#[test]
+fn m4_assist_remind_dirty_fires_periodically_without_permanent_suppression() {
+    use sync_tool::app::manager::ManagerPorts;
+    use sync_tool::domain::model::{AlertKind, UserAlert};
+    use sync_tool::domain::ports::NotificationPort;
+    use sync_tool::platform::notifications::AlertDeduplicator;
+
+    struct RecordingNotifier {
+        dedup: Mutex<AlertDeduplicator>,
+        emitted: Mutex<Vec<UserAlert>>,
+    }
+
+    impl NotificationPort for RecordingNotifier {
+        fn notify(&self, alert: &UserAlert) {
+            if self
+                .dedup
+                .lock()
+                .expect("dedup lock")
+                .should_emit(&alert.repo, alert.kind)
+            {
+                self.emitted.lock().expect("emit lock").push(alert.clone());
+            }
+        }
+
+        fn clear_repo_alert(&self, repo: &str) {
+            self.dedup.lock().expect("dedup lock").clear(repo);
+        }
+    }
+
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            modified: vec!["main.rs".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+    let notifier = Arc::new(RecordingNotifier {
+        dedup: Mutex::new(AlertDeduplicator::default()),
+        emitted: Mutex::new(Vec::new()),
+    });
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![RepoConfig {
+            name: "code".into(),
+            strategy: CommitStrategy::Assist,
+            remind_dirty_minutes: 30,
+            ..default_repo()
+        }],
+    };
+
+    let base_now = Instant::now();
+    let manager = RepoManager::start_with_ports(
+        &config,
+        ManagerPorts {
+            git_factory: factory,
+            state_store: Arc::new(MemoryStateStore::new(AppStateLedger::default())),
+            ui_wake: Arc::new(NoopWake),
+            notifier: Arc::clone(&notifier) as Arc<dyn NotificationPort>,
+        },
+        ClockSnapshot {
+            now: base_now,
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 10,
+            minute: 0,
+            second: 0,
+        },
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Dirty
+    }));
+
+    // Tick at +31m -> first reminder fires.
+    manager.send_to(
+        "code",
+        RepoCommand::StrategyTick(ClockSnapshot {
+            now: base_now + Duration::from_secs(31 * 60),
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 10,
+            minute: 31,
+            second: 0,
+        }),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        notifier.emitted.lock().expect("emit lock").len() == 1
+    }));
+    assert_eq!(
+        notifier.emitted.lock().expect("emit lock")[0].kind,
+        AlertKind::RemindDirty
+    );
+
+    // Tick at +65m (another remind_dirty_minutes later) -> second periodic reminder must NOT be suppressed.
+    manager.send_to(
+        "code",
+        RepoCommand::StrategyTick(ClockSnapshot {
+            now: base_now + Duration::from_secs(65 * 60),
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 11,
+            minute: 5,
+            second: 0,
+        }),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        notifier.emitted.lock().expect("emit lock").len() == 2
+    }));
+
+    manager.shutdown_and_join();
+}
+
+#[test]
+fn m4_flush_dirty_with_timeout_completes_fast_repos_and_bounds_slow_repos() {
+    struct SlowFetchGit {
+        inner: MockGitPort,
+        fetch_delay: Duration,
+    }
+
+    impl GitPort for SlowFetchGit {
+        fn inspect(&self) -> Result<RepoInspection, GitError> {
+            self.inner.inspect()
+        }
+        fn is_in_broken_git_state(&self) -> bool {
+            self.inner.is_in_broken_git_state()
+        }
+        fn status(&self) -> Result<WorkingTreeChanges, GitError> {
+            self.inner.status()
+        }
+        fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
+            self.inner.measure_file_sizes(rel_paths)
+        }
+        fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+            self.inner.stage_all_and_commit(message)
+        }
+        fn fetch(&self, remote: &str) -> Result<(), GitError> {
+            if !self.fetch_delay.is_zero() {
+                std::thread::sleep(self.fetch_delay);
+            }
+            self.inner.fetch(remote)
+        }
+        fn has_local_commits(&self) -> Result<bool, GitError> {
+            self.inner.has_local_commits()
+        }
+        fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
+            self.inner.remote_branch_exists(remote, branch)
+        }
+        fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
+            self.inner.divergence(remote, branch)
+        }
+        fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.pull_ff_only(remote, branch)
+        }
+        fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.pull_rebase(remote, branch)
+        }
+        fn rebase_abort(&self) -> Result<(), GitError> {
+            self.inner.rebase_abort()
+        }
+        fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.push(remote, branch)
+        }
+        fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.push_set_upstream(remote, branch)
+        }
+        fn push_conflict_backup_branch(
+            &self,
+            remote: &str,
+            machine_name: &str,
+        ) -> Result<String, GitError> {
+            self.inner.push_conflict_backup_branch(remote, machine_name)
+        }
+    }
+
+    let fast_git = Arc::new(SlowFetchGit {
+        inner: MockGitPort::new(MockGitState {
+            divergence: Some(BranchDivergence {
+                ahead: 1,
+                behind: 0,
+            }),
+            ..Default::default()
+        }),
+        fetch_delay: Duration::ZERO,
+    });
+    let clean_git = Arc::new(SlowFetchGit {
+        inner: MockGitPort::new(MockGitState::default()),
+        fetch_delay: Duration::ZERO,
+    });
+    let slow_git = Arc::new(SlowFetchGit {
+        inner: MockGitPort::new(MockGitState {
+            divergence: Some(BranchDivergence {
+                ahead: 1,
+                behind: 0,
+            }),
+            ..Default::default()
+        }),
+        fetch_delay: Duration::from_millis(650),
+    });
+
+    let fast_ref = Arc::clone(&fast_git);
+    let clean_ref = Arc::clone(&clean_git);
+    let slow_ref = Arc::clone(&slow_git);
+    let factory: GitFactory = Arc::new(move |repo, _| match repo.name.as_str() {
+        "fast" => Arc::clone(&fast_ref) as Arc<dyn GitPort>,
+        "clean" => Arc::clone(&clean_ref) as Arc<dyn GitPort>,
+        _ => Arc::clone(&slow_ref) as Arc<dyn GitPort>,
+    });
+
+    let make_repo = |name: &str| RepoConfig {
+        name: name.into(),
+        ..default_repo()
+    };
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![make_repo("fast"), make_repo("clean"), make_repo("slow")],
+    };
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        Arc::new(MemoryStateStore::new(AppStateLedger::default())),
+        Arc::new(NoopWake),
+    );
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::Synced && s.last_sync_at.is_some())
+    }));
+    assert!(
+        !manager.has_pending_flush_work(),
+        "clean repos must report no pending flush work"
+    );
+
+    // Mark fast & slow dirty; keep clean untouched.
+    let clean_calls_before = clean_git.inner.calls().len();
+    assert!(
+        clean_calls_before >= 1,
+        "startup sync for clean repo should have already completed"
+    );
+    fast_git.inner.state.lock().expect("fast lock").changes = WorkingTreeChanges {
+        modified: vec!["fast.md".into()],
+        ..Default::default()
+    };
+    slow_git.inner.state.lock().expect("slow lock").changes = WorkingTreeChanges {
+        modified: vec!["slow.md".into()],
+        ..Default::default()
+    };
+    manager.send_to("fast", RepoCommand::FileChanged);
+    manager.send_to("slow", RepoCommand::FileChanged);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .filter(|s| s.status == RepoStatusKind::Dirty)
+            .count()
+            == 2
+    }));
+    assert!(
+        manager.has_pending_flush_work(),
+        "dirty repos must report pending flush work"
+    );
+
+    let started = Instant::now();
+    let report = manager.flush_dirty_with_timeout(Duration::from_millis(220));
+    let elapsed = started.elapsed();
+
+    assert_eq!(report.total, 3);
+    assert_eq!(report.completed, 2);
+    assert_eq!(report.timed_out, 1);
+    assert!(
+        elapsed < Duration::from_millis(520),
+        "flush should respect deadline and not wait for 650ms slow repo, took {:?}",
+        elapsed
+    );
+    assert!(
+        fast_git
+            .inner
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("commit:")),
+        "fast dirty repo must commit within deadline"
+    );
+    assert_eq!(
+        clean_git.inner.calls().len(),
+        clean_calls_before,
+        "clean repo must acknowledge immediately without invoking any Git or network command"
+    );
+
+    manager.shutdown_and_join();
+}
+
+#[test]
+fn m4_expired_queued_power_flush_is_skipped_after_timeout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BlockingPollGit {
+        inner: MockGitPort,
+        block_fetch: AtomicBool,
+    }
+
+    impl GitPort for BlockingPollGit {
+        fn inspect(&self) -> Result<RepoInspection, GitError> {
+            self.inner.inspect()
+        }
+        fn is_in_broken_git_state(&self) -> bool {
+            self.inner.is_in_broken_git_state()
+        }
+        fn status(&self) -> Result<WorkingTreeChanges, GitError> {
+            self.inner.status()
+        }
+        fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
+            self.inner.measure_file_sizes(rel_paths)
+        }
+        fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+            self.inner.stage_all_and_commit(message)
+        }
+        fn fetch(&self, remote: &str) -> Result<(), GitError> {
+            while self.block_fetch.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.inner.fetch(remote)
+        }
+        fn has_local_commits(&self) -> Result<bool, GitError> {
+            self.inner.has_local_commits()
+        }
+        fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError> {
+            self.inner.remote_branch_exists(remote, branch)
+        }
+        fn divergence(&self, remote: &str, branch: &str) -> Result<BranchDivergence, GitError> {
+            self.inner.divergence(remote, branch)
+        }
+        fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.pull_ff_only(remote, branch)
+        }
+        fn pull_rebase(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.pull_rebase(remote, branch)
+        }
+        fn rebase_abort(&self) -> Result<(), GitError> {
+            self.inner.rebase_abort()
+        }
+        fn push(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.push(remote, branch)
+        }
+        fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<(), GitError> {
+            self.inner.push_set_upstream(remote, branch)
+        }
+        fn push_conflict_backup_branch(
+            &self,
+            remote: &str,
+            machine_name: &str,
+        ) -> Result<String, GitError> {
+            self.inner.push_conflict_backup_branch(remote, machine_name)
+        }
+    }
+
+    let git = Arc::new(BlockingPollGit {
+        inner: MockGitPort::new(MockGitState::default()),
+        block_fetch: AtomicBool::new(false),
+    });
+    let git_ref = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_ref) as Arc<dyn GitPort>);
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![default_repo()],
+    };
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        Arc::new(MemoryStateStore::new(AppStateLedger::default())),
+        Arc::new(NoopWake),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::Synced && s.last_sync_at.is_some())
+    }));
+
+    // Dirty the repo, then hold the worker inside a slow BackgroundPoll.
+    git.inner.state.lock().expect("mock lock").changes = WorkingTreeChanges {
+        modified: vec!["draft.md".into()],
+        ..Default::default()
+    };
+    manager.send_to("notes", RepoCommand::FileChanged);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Dirty
+    }));
+
+    git.block_fetch.store(true, Ordering::Release);
+    manager.broadcast(RepoCommand::BackgroundPoll);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Syncing
+    }));
+
+    // Enqueue PowerFlushWithAck while worker is blocked -> times out and marks flush cancelled.
+    let report = manager.flush_dirty_with_timeout(Duration::from_millis(80));
+    assert_eq!(report.total, 1);
+    assert_eq!(report.completed, 0);
+    assert_eq!(report.timed_out, 1);
+
+    // Unblock poll (simulating wake after sleep): queued stale flush must be skipped without committing.
+    git.block_fetch.store(false, Ordering::Release);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Dirty
+    }));
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !git.inner.calls().iter().any(|c| c.starts_with("commit:")),
+        "expired queued power flush must not commit after timeout"
+    );
+
+    manager.shutdown_and_join();
+}
+
+#[test]
+fn m4_six_repo_offline_to_reconnect_stress_converges_cleanly() {
+    let store = Arc::new(MemoryStateStore::new(AppStateLedger::default()));
+    let mut repos = Vec::new();
+    let mut gits: std::collections::HashMap<String, Arc<MockGitPort>> =
+        std::collections::HashMap::new();
+
+    for i in 1..=6 {
+        let name = format!("vault-{i}");
+        repos.push(RepoConfig {
+            name: name.clone(),
+            ..default_repo()
+        });
+        gits.insert(
+            name,
+            Arc::new(MockGitPort::new(MockGitState {
+                changes: WorkingTreeChanges {
+                    modified: vec![format!("note-{i}.md")],
+                    ..Default::default()
+                },
+                fetch_fails: true,
+                divergence: Some(BranchDivergence {
+                    ahead: 1,
+                    behind: 0,
+                }),
+                ..Default::default()
+            })),
+        );
+    }
+
+    let gits_for_factory = gits.clone();
+    let factory: GitFactory = Arc::new(move |repo, _| {
+        Arc::clone(gits_for_factory.get(&repo.name).expect("repo mock")) as Arc<dyn GitPort>
+    });
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos,
+    };
+
+    let manager = RepoManager::start(
+        &config,
+        factory,
+        Arc::clone(&store) as Arc<dyn StateStorePort>,
+        Arc::new(NoopWake),
+    );
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::OfflinePending)
+    }));
+
+    // Commit-First while offline -> all 6 repos commit locally and record ledger timestamps.
+    manager.broadcast(RepoCommand::ManualSync);
+    assert!(wait_until(Duration::from_secs(3), || {
+        gits.values()
+            .all(|g| g.calls().iter().any(|c| c.starts_with("commit:")))
+    }));
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::OfflinePending)
+    }));
+
+    // Reconnect network -> background poll pushes all 6 repos cleanly without extra commits.
+    for git in gits.values() {
+        git.state.lock().expect("mock lock").fetch_fails = false;
+    }
+    manager.broadcast(RepoCommand::BackgroundPoll);
+    assert!(wait_until(Duration::from_secs(3), || {
+        manager
+            .snapshots_ordered()
+            .iter()
+            .all(|s| s.status == RepoStatusKind::Synced)
+    }));
+    manager.shutdown_and_join();
+
+    let ledger = manager.ledger_snapshot();
+    for i in 1..=6 {
+        let name = format!("vault-{i}");
+        assert!(
+            ledger
+                .repos
+                .get(&name)
+                .and_then(|s| s.last_auto_commit_at.as_ref())
+                .is_some(),
+            "missing ledger entry for {name}"
+        );
+        let commit_count = gits[&name]
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("commit:"))
+            .count();
+        assert_eq!(commit_count, 1, "expected exactly 1 commit for {name}");
+    }
+}
+
+#[test]
+fn m4_legacy_config_without_notifications_flag_defaults_to_enabled() {
+    let legacy_toml = r#"
+[general]
+poll_interval_seconds = 300
+git_timeout_seconds = 30
+"#;
+    let cfg: AppConfig = toml::from_str(legacy_toml).expect("parse legacy TOML");
+    cfg.validate().expect("valid legacy config");
+    assert!(cfg.general.notifications_enabled);
+}

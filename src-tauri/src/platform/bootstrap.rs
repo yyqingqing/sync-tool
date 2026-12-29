@@ -1,21 +1,24 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
 use tauri::{App, Manager};
+use tracing::info;
 
 use crate::app::config::AppConfig;
-use crate::app::manager::{GitFactory, RepoCommand, RepoManager};
-use crate::domain::ports::GitPort;
+use crate::app::manager::{GitFactory, ManagerPorts, RepoCommand, RepoManager};
+use crate::domain::ports::{GitPort, NotificationPort};
+use crate::domain::strategy::ClockSnapshot;
 use crate::infra::git_cli::GitCliAdapter;
 use crate::infra::logging::LogRingBuffer;
 use crate::infra::state_store::TomlStateStore;
 use crate::infra::watcher::RepoWatchers;
 use crate::platform::commands::{AppState, RuntimeHandles, TauriUiWake};
+use crate::platform::notifications::TauriNotifier;
 use crate::platform::tray::{TrayState, open_or_focus_main_window};
-use crate::platform::win_events;
+use crate::platform::win_events::{self, PowerLifecycleHooks};
 
 /// Startup parameters passed into Tauri's `.setup` hook.
 pub struct BootContext {
@@ -29,12 +32,16 @@ pub struct BootContext {
 }
 
 /// Wire up the core sync engine, filesystem watchers, dedicated Win32 lifecycle loop,
-/// Tauri system tray, and optional initial main window.
+/// native notifications, Tauri system tray, and optional initial main window.
 pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.handle().clone();
     let state_store = Arc::new(TomlStateStore::new(ctx.state_path.clone()));
     let general_flags = Arc::new(RwLock::new(ctx.config.general.clone()));
     let ui_wake = Arc::new(TauriUiWake::new(app_handle.clone()));
+    let notifier = Arc::new(TauriNotifier::new(
+        app_handle.clone(),
+        Arc::clone(&general_flags),
+    ));
 
     let git_factory: GitFactory = Arc::new(|repo, general| {
         let timeout = Duration::from_secs(general.git_timeout_seconds);
@@ -45,11 +52,15 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
         )) as Arc<dyn GitPort>
     });
 
-    let manager = Arc::new(RepoManager::start(
+    let manager = Arc::new(RepoManager::start_with_ports(
         &ctx.config,
-        git_factory,
-        state_store,
-        ui_wake,
+        ManagerPorts {
+            git_factory,
+            state_store,
+            ui_wake,
+            notifier: Arc::clone(&notifier) as Arc<dyn NotificationPort>,
+        },
+        ClockSnapshot::current(),
     ));
 
     let mgr_for_watch = Arc::clone(&manager);
@@ -60,7 +71,39 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
 
     let scheduler = manager.spawn_scheduler().context("无法启动定时调度线程")?;
 
-    let (mut win_events_handle, sys_event_rx) = win_events::spawn_system_event_loop()?;
+    let mgr_for_check = Arc::clone(&manager);
+    let flags_for_check = Arc::clone(&general_flags);
+    let mgr_for_flush = Arc::clone(&manager);
+    let app_for_end = app_handle.clone();
+    let allow_exit_for_end = Arc::clone(&ctx.allow_exit);
+    let power_hooks = PowerLifecycleHooks {
+        has_flush_work: Arc::new(move || {
+            let enabled = flags_for_check
+                .read()
+                .map(|g| g.sync_on_sleep_or_shutdown)
+                .unwrap_or(true);
+            enabled && mgr_for_check.has_pending_flush_work()
+        }),
+        on_bounded_flush: Arc::new(move |budget| {
+            let report = mgr_for_flush.flush_dirty_with_timeout(budget);
+            info!(
+                budget_ms = budget.as_millis() as u64,
+                total = report.total,
+                completed = report.completed,
+                timed_out = report.timed_out,
+                "电源/关机限时收尾同步结束"
+            );
+        }),
+        on_end_session: Arc::new(move || {
+            allow_exit_for_end.store(true, Ordering::Release);
+            if let Some(st) = app_for_end.try_state::<AppState>() {
+                st.shutting_down.store(true, Ordering::Release);
+            }
+            app_for_end.exit(0);
+        }),
+    };
+
+    let (mut win_events_handle, sys_event_rx) = win_events::spawn_system_event_loop(power_hooks)?;
     let app_for_show = app_handle.clone();
     let bridge_handle = win_events::spawn_lifecycle_bridge(
         sys_event_rx,
@@ -87,6 +130,7 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
         manager,
         watchers: Mutex::new(Some(watchers)),
         log_ring: ctx.log_ring,
+        notifier,
         tray: Mutex::new(tray),
         config_op_lock: Mutex::new(()),
         runtime_handles: Mutex::new(Some(RuntimeHandles {

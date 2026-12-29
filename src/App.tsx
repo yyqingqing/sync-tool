@@ -15,6 +15,7 @@ export function App() {
     snapshots,
     config,
     runtimeInfo,
+    autostartEnabled,
     loading,
     busyKeys,
     toast,
@@ -29,6 +30,8 @@ export function App() {
     removeRepo,
     reloadFromDisk,
     openPath,
+    toggleAutostart,
+    sendTestNotification,
     inspectPath,
     pickDirectory,
   } = useSyncDashboard();
@@ -158,10 +161,15 @@ export function App() {
           <SettingsPage
             config={config}
             runtimeInfo={runtimeInfo}
+            autostartEnabled={autostartEnabled}
+            autostartBusy={busyKeys.has("autostart")}
+            testingNotification={busyKeys.has("test-notification")}
             reloading={busyKeys.has("reload-config")}
             onSaveConfig={saveConfig}
             onOpenPath={openPath}
             onReloadFromDisk={reloadFromDisk}
+            onToggleAutostart={toggleAutostart}
+            onSendTestNotification={sendTestNotification}
           />
         ) : null}
 

@@ -3,6 +3,7 @@ pub mod domain;
 pub mod infra;
 pub mod platform;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -23,7 +24,7 @@ pub fn run() -> Result<()> {
     let cli = CliArgs::parse();
     let custom_config = cli.config_path.is_some();
     let config_path = match cli.config_path {
-        Some(p) => p,
+        Some(p) => resolve_absolute_path(p)?,
         None => AppConfig::default_config_path()?,
     };
 
@@ -83,6 +84,16 @@ pub fn run() -> Result<()> {
         AppConfig::default_state_path()?
     };
 
+    let autostart_args: Vec<String> = if custom_config {
+        vec![
+            "--minimized".to_string(),
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+        ]
+    } else {
+        vec!["--minimized".to_string()]
+    };
+
     let allow_exit = Arc::new(AtomicBool::new(false));
     let boot_ctx = BootContext {
         config_path,
@@ -96,6 +107,12 @@ pub fn run() -> Result<()> {
 
     let tauri_app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args(autostart_args)
+                .build(),
+        )
         .setup(move |app| setup_app(app, boot_ctx))
         .invoke_handler(tauri::generate_handler![
             commands::get_repo_snapshots,
@@ -110,6 +127,9 @@ pub fn run() -> Result<()> {
             commands::set_all_paused,
             commands::get_recent_logs,
             commands::open_managed_path,
+            commands::get_autostart_enabled,
+            commands::set_autostart_enabled,
+            commands::send_test_notification,
         ])
         .build(tauri::generate_context!())
         .context("初始化 Tauri 应用上下文失败")?;
@@ -119,4 +139,9 @@ pub fn run() -> Result<()> {
     });
 
     Ok(())
+}
+
+fn resolve_absolute_path(path: PathBuf) -> Result<PathBuf> {
+    std::path::absolute(&path)
+        .with_context(|| format!("无法解析配置文件绝对路径: {}", path.display()))
 }

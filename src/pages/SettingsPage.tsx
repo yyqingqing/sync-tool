@@ -3,6 +3,7 @@ import type { AppConfig, ManagedPathTarget, RuntimeInfo } from "@/api/types";
 import { CommitTemplateSection } from "@/components/settings/CommitTemplateSection";
 import { RuntimePathsSection } from "@/components/settings/RuntimePathsSection";
 import { SafetySection } from "@/components/settings/SafetySection";
+import { SystemIntegrationSection } from "@/components/settings/SystemIntegrationSection";
 import { Button } from "@/components/ui/Button";
 import { Switch } from "@/components/ui/Switch";
 import { DEFAULT_IGNORE_PATTERNS, useAppConfigForm } from "@/hooks/useAppConfigForm";
@@ -10,19 +11,29 @@ import { DEFAULT_IGNORE_PATTERNS, useAppConfigForm } from "@/hooks/useAppConfigF
 interface SettingsPageProps {
   config: AppConfig | null;
   runtimeInfo: RuntimeInfo | null;
+  autostartEnabled: boolean;
+  autostartBusy: boolean;
+  testingNotification: boolean;
   reloading: boolean;
   onSaveConfig: (nextConfig: AppConfig, successMsg?: string) => Promise<boolean>;
   onOpenPath: (target: ManagedPathTarget) => void;
   onReloadFromDisk: () => Promise<boolean>;
+  onToggleAutostart: (enabled: boolean) => void;
+  onSendTestNotification: () => void;
 }
 
 export function SettingsPage({
   config,
   runtimeInfo,
+  autostartEnabled,
+  autostartBusy,
+  testingNotification,
   reloading,
   onSaveConfig,
   onOpenPath,
   onReloadFromDisk,
+  onToggleAutostart,
+  onSendTestNotification,
 }: SettingsPageProps) {
   const {
     general,
@@ -70,6 +81,16 @@ export function SettingsPage({
 
       <div className="flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-4xl space-y-5 pb-12">
+          <SystemIntegrationSection
+            autostartEnabled={autostartEnabled}
+            autostartBusy={autostartBusy}
+            notificationsEnabled={general.notifications_enabled}
+            testingNotification={testingNotification}
+            onToggleAutostart={onToggleAutostart}
+            onToggleNotifications={(checked) => updateGeneral({ notifications_enabled: checked })}
+            onSendTestNotification={onSendTestNotification}
+          />
+
           <section className="rounded-xl border border-border bg-surface p-5">
             <h2 className="text-[15.5px] font-semibold text-ink">同步周期与电源生命周期</h2>
             <div className="mt-4 grid grid-cols-2 gap-4">

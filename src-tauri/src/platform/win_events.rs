@@ -1,5 +1,6 @@
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -8,46 +9,67 @@ use tracing::info;
 use crate::app::config::GeneralConfig;
 use crate::app::manager::{RepoCommand, RepoManager};
 
+/// Bounded synchronous flush callback executed on Windows suspend/shutdown broadcasts.
+pub type BoundedFlushFn = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// Synchronous power & session-end callbacks executed on Windows broadcasts.
+#[derive(Clone)]
+pub struct PowerLifecycleHooks {
+    /// Fast non-blocking check whether sleep/shutdown flush is enabled and has work to do.
+    pub has_flush_work: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Bounded synchronous flush invoked before suspend or shutdown proceeds.
+    pub on_bounded_flush: BoundedFlushFn,
+    /// Invoked when Windows confirms session end (`WM_ENDSESSION` with `wparam != 0`).
+    pub on_end_session: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Windows session & power lifecycle events that drive editor-agnostic syncing,
 /// plus single-instance wakeup requests to show the main dashboard window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemEvent {
     SessionLock,
     SessionUnlock,
-    Suspend,
     Resume,
-    Shutdown,
     ShowMainWindow,
 }
 
 #[cfg(windows)]
 mod imp {
     use std::ptr;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use anyhow::{Result, bail};
     use crossbeam_channel::Sender;
-    use tracing::warn;
+    use tracing::{info, warn};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::RemoteDesktop::{
         NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
     };
+    use windows_sys::Win32::System::Shutdown::{
+        ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
         MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
-        TranslateMessage, WM_DESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE,
-        WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        TranslateMessage, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+        WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
-    use super::SystemEvent;
+    use super::{PowerLifecycleHooks, SystemEvent};
 
     const WINDOW_CLASS_NAME: &str = "SyncToolHiddenEventWindow\0";
+    const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(4);
+    const SUSPEND_FLUSH_BUDGET: Duration = Duration::from_millis(1800);
+
     pub const WM_APP_QUIT: u32 = 0x8002;
     pub const WM_APP_SHOW_MAIN: u32 = 0x8003;
 
     /// Active lifecycle event sender cleared on `SystemEventWindow::drop` so bridge threads exit cleanly.
     static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
+    /// Active power/shutdown callbacks cleared on `SystemEventWindow::drop` so no Arc leaks on exit.
+    static POWER_HOOKS: Mutex<Option<PowerLifecycleHooks>> = Mutex::new(None);
 
     /// Thread-safe handle used to stop the dedicated hidden Win32 lifecycle event loop on exit.
     #[derive(Clone, Copy, Debug)]
@@ -87,9 +109,12 @@ mod imp {
     }
 
     impl SystemEventWindow {
-        pub fn create(tx: Sender<SystemEvent>) -> Result<Self> {
+        pub fn create(tx: Sender<SystemEvent>, hooks: PowerLifecycleHooks) -> Result<Self> {
             if let Ok(mut slot) = EVENT_TX.lock() {
                 *slot = Some(tx);
+            }
+            if let Ok(mut slot) = POWER_HOOKS.lock() {
+                *slot = Some(hooks);
             }
 
             let class_name: Vec<u16> = WINDOW_CLASS_NAME.encode_utf16().collect();
@@ -135,9 +160,7 @@ mod imp {
             };
 
             if hwnd.is_null() {
-                if let Ok(mut slot) = EVENT_TX.lock() {
-                    *slot = None;
-                }
+                clear_static_callbacks();
                 bail!("创建 Windows 隐藏生命周期监听窗口失败");
             }
 
@@ -185,9 +208,16 @@ mod imp {
                     DestroyWindow(self.hwnd);
                 }
             }
-            if let Ok(mut slot) = EVENT_TX.lock() {
-                *slot = None;
-            }
+            clear_static_callbacks();
+        }
+    }
+
+    fn clear_static_callbacks() {
+        if let Ok(mut slot) = EVENT_TX.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = POWER_HOOKS.lock() {
+            *slot = None;
         }
     }
 
@@ -196,6 +226,34 @@ mod imp {
             && let Some(tx) = slot.as_ref()
         {
             let _ = tx.send(evt);
+        }
+    }
+
+    fn has_pending_power_flush() -> bool {
+        let check = POWER_HOOKS
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|h| Arc::clone(&h.has_flush_work)));
+        check.is_some_and(|f| f())
+    }
+
+    fn invoke_bounded_flush(budget: Duration) {
+        let cb = POWER_HOOKS
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|h| Arc::clone(&h.on_bounded_flush)));
+        if let Some(flush) = cb {
+            flush(budget);
+        }
+    }
+
+    fn invoke_end_session() {
+        let cb = POWER_HOOKS
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|h| Arc::clone(&h.on_end_session)));
+        if let Some(end_session) = cb {
+            end_session();
         }
     }
 
@@ -216,15 +274,41 @@ mod imp {
             }
             WM_POWERBROADCAST => {
                 match wparam as u32 {
-                    PBT_APMSUSPEND => emit_event(SystemEvent::Suspend),
+                    PBT_APMSUSPEND => {
+                        if has_pending_power_flush() {
+                            info!("收到 Windows 休眠广播，执行限时收尾同步");
+                            invoke_bounded_flush(SUSPEND_FLUSH_BUDGET);
+                        }
+                    }
                     PBT_APMRESUMEAUTOMATIC => emit_event(SystemEvent::Resume),
                     _ => {}
                 }
                 1
             }
             WM_QUERYENDSESSION => {
-                emit_event(SystemEvent::Shutdown);
+                if has_pending_power_flush() {
+                    info!("收到 Windows 关机/注销广播，执行限时收尾同步");
+                    let reason: Vec<u16> = "sync-tool 正在安全保存并同步 Git 更改\0"
+                        .encode_utf16()
+                        .collect();
+                    // SAFETY: `hwnd` is our valid top-level hidden window and `reason` is null-terminated UTF-16.
+                    let blocked = unsafe { ShutdownBlockReasonCreate(hwnd, reason.as_ptr()) } != 0;
+                    invoke_bounded_flush(SHUTDOWN_FLUSH_BUDGET);
+                    if blocked {
+                        // SAFETY: Releases the shutdown block reason registered on `hwnd` above before returning TRUE.
+                        unsafe {
+                            ShutdownBlockReasonDestroy(hwnd);
+                        }
+                    }
+                }
                 1
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    info!("收到 Windows 会话结束通知（WM_ENDSESSION），放行应用退出");
+                    invoke_end_session();
+                }
+                0
             }
             WM_APP_SHOW_MAIN => {
                 emit_event(SystemEvent::ShowMainWindow);
@@ -248,7 +332,7 @@ mod imp {
     use anyhow::Result;
     use crossbeam_channel::Sender;
 
-    use super::SystemEvent;
+    use super::{PowerLifecycleHooks, SystemEvent};
 
     #[derive(Clone, Copy, Debug)]
     pub struct WindowHandle;
@@ -264,7 +348,7 @@ mod imp {
     pub struct SystemEventWindow;
 
     impl SystemEventWindow {
-        pub fn create(_tx: Sender<SystemEvent>) -> Result<Self> {
+        pub fn create(_tx: Sender<SystemEvent>, _hooks: PowerLifecycleHooks) -> Result<Self> {
             Ok(Self)
         }
 
@@ -301,24 +385,36 @@ impl SystemEventLoopHandle {
     }
 }
 
+impl Drop for SystemEventLoopHandle {
+    fn drop(&mut self) {
+        if self.loop_thread.is_some() {
+            self.window_handle.post_quit();
+        }
+    }
+}
+
 /// Spawn a dedicated Win32 message-loop thread hosting the invisible top-level event window
 /// so it coexists cleanly with Tauri's main UI event loop at 0% idle CPU.
-pub fn spawn_system_event_loop() -> Result<(SystemEventLoopHandle, Receiver<SystemEvent>)> {
+pub fn spawn_system_event_loop(
+    power_hooks: PowerLifecycleHooks,
+) -> Result<(SystemEventLoopHandle, Receiver<SystemEvent>)> {
     let (evt_tx, evt_rx): (Sender<SystemEvent>, Receiver<SystemEvent>) = unbounded();
     let (ready_tx, ready_rx) = bounded::<Result<WindowHandle>>(1);
 
     let loop_thread = std::thread::Builder::new()
         .name("win-lifecycle-events".into())
-        .spawn(move || match SystemEventWindow::create(evt_tx) {
-            Ok(window) => {
-                let handle = window.handle();
-                let _ = ready_tx.send(Ok(handle));
-                window.run_message_loop();
-            }
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-            }
-        })
+        .spawn(
+            move || match SystemEventWindow::create(evt_tx, power_hooks) {
+                Ok(window) => {
+                    let handle = window.handle();
+                    let _ = ready_tx.send(Ok(handle));
+                    window.run_message_loop();
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            },
+        )
         .context("无法启动 Windows 生命周期监听线程")?;
 
     let window_handle = ready_rx
@@ -335,7 +431,7 @@ pub fn spawn_system_event_loop() -> Result<(SystemEventLoopHandle, Receiver<Syst
     ))
 }
 
-/// Bridge Windows lock/unlock/sleep/wake/shutdown and single-instance wakeup events.
+/// Bridge asynchronous Windows lock/unlock/wake and single-instance wakeup events.
 pub fn spawn_lifecycle_bridge(
     rx: Receiver<SystemEvent>,
     manager: Arc<RepoManager>,
@@ -354,11 +450,6 @@ pub fn spawn_lifecycle_bridge(
                 let flags = general.read().map(|g| g.clone()).unwrap_or_default();
                 match evt {
                     SystemEvent::SessionLock if flags.sync_on_lock => {
-                        manager.broadcast(RepoCommand::SessionFlush);
-                    }
-                    SystemEvent::Suspend | SystemEvent::Shutdown
-                        if flags.sync_on_sleep_or_shutdown =>
-                    {
                         manager.broadcast(RepoCommand::SessionFlush);
                     }
                     SystemEvent::SessionUnlock | SystemEvent::Resume

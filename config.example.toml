@@ -24,6 +24,8 @@ machine_name = "HomePC"
 include_commit_body = true
 # 定点打卡（scheduled）策略在开机检测到残留改动且错过最近定点时，是否自动补打 1 次
 catch_up_missed_schedule = true
+# 是否开启 Windows 原生异常与提醒系统通知（冲突/熔断/未就绪/异常/assist 长期未提交，内置去重防刷屏）
+notifications_enabled = true
 
 [safety]
 # 单文件大小上限（MB），超出则触发熔断暂停自动提交

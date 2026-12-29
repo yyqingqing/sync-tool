@@ -491,3 +491,80 @@ fn real_git_not_ready_guards_and_file_size_fuse() {
     assert!(fuse_out.should_pause);
     assert!(!fuse_out.committed);
 }
+
+#[test]
+fn real_git_offline_commit_then_reconnect_pushes_linearly_without_duplicate_commit() {
+    let ws = TempWorkspace::new("offline-reconnect");
+    let remote = ws.path("remote.git");
+    let remote_offline = ws.path("remote-offline.git");
+    let local = ws.path("device-a");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+
+    let cfg = make_repo_cfg("notes", &local);
+    let safety = SafetyRules {
+        max_file_size_mb: 50,
+        max_delete_count_per_commit: 10,
+    };
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+
+    // Initial commit & push while online.
+    fs::write(local.join("base.md"), "initial\n").expect("write base");
+    let init_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(init_out.status, RepoStatusKind::Synced);
+    assert!(init_out.committed);
+
+    // Simulate network outage by temporarily moving the bare remote away.
+    fs::rename(&remote, &remote_offline).expect("move remote offline");
+    fs::write(local.join("offline-note.md"), "written while offline\n").expect("write offline");
+
+    let offline_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: true,
+        },
+    );
+    assert_eq!(offline_out.status, RepoStatusKind::OfflinePending);
+    assert!(offline_out.committed);
+    assert!(offline_out.working_tree_clean);
+
+    // Restore remote and run background poll (no new auto-commit needed).
+    fs::rename(&remote_offline, &remote).expect("restore remote");
+    let reconnect_out = execute_linear_sync(
+        &adapter,
+        &SyncContext {
+            repo: &cfg,
+            safety: &safety,
+            machine_name: "DeviceA",
+            commit_template: None,
+            include_commit_body: true,
+            clock: make_clock(),
+            allow_auto_commit: false,
+        },
+    );
+    assert_eq!(reconnect_out.status, RepoStatusKind::Synced);
+    assert!(!reconnect_out.committed);
+
+    let remote_commits = git_cmd(&remote, &["rev-list", "--count", "refs/heads/main"]);
+    assert_eq!(remote_commits.trim(), "2");
+    let merges = git_cmd(&remote, &["rev-list", "--merges", "refs/heads/main"]);
+    assert!(merges.trim().is_empty());
+}
