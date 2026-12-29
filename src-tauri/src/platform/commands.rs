@@ -76,8 +76,8 @@ pub struct RuntimeInfo {
 
 /// Background thread handles joined gracefully on explicit Tray Quit.
 pub struct RuntimeHandles {
-    pub scheduler: SchedulerHandle,
-    pub win_events: SystemEventLoopHandle,
+    pub scheduler: Option<SchedulerHandle>,
+    pub win_events: Option<SystemEventLoopHandle>,
 }
 
 /// Shared Tauri managed application state bridging backend engines and IPC commands.
@@ -256,9 +256,13 @@ impl AppState {
                     .ok()
                     .and_then(|mut guard| guard.take());
                 if let Some(handles) = handles {
-                    handles.scheduler.stop_and_join();
+                    if let Some(scheduler) = handles.scheduler {
+                        scheduler.stop_and_join();
+                    }
                     state.manager.shutdown_and_join();
-                    handles.win_events.stop_and_join();
+                    if let Some(win_events) = handles.win_events {
+                        win_events.stop_and_join();
+                    }
                 } else {
                     state.manager.shutdown_and_join();
                 }
@@ -266,6 +270,31 @@ impl AppState {
                 info!("sync-tool 已安全退出");
                 app.exit(0);
             });
+    }
+
+    /// Bounded synchronous cleanup executed on Windows `WM_ENDSESSION` (`wparam != 0`) from the
+    /// Win32 lifecycle thread: stops watchers & scheduler, drains in-flight repo workers up to
+    /// 1.5s without self-joining the lifecycle thread, then exits Tauri cleanly.
+    pub fn perform_session_end_cleanup(&self, app: &AppHandle) {
+        self.allow_exit.store(true, Ordering::Release);
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut guard) = self.watchers.lock() {
+            let _ = guard.take();
+        }
+        let scheduler = self
+            .runtime_handles
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().and_then(|h| h.scheduler.take()));
+        if let Some(scheduler) = scheduler {
+            scheduler.stop_and_join();
+        }
+        self.manager
+            .shutdown_with_timeout(Duration::from_millis(1500));
+        info!("已响应 Windows 会话结束并完成限时资源回收");
+        app.exit(0);
     }
 }
 

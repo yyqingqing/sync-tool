@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tauri::{App, Manager};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::app::config::AppConfig;
 use crate::app::manager::{GitFactory, ManagerPorts, RepoCommand, RepoManager};
@@ -64,10 +64,12 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
     ));
 
     let mgr_for_watch = Arc::clone(&manager);
-    let watchers = RepoWatchers::start(
-        &ctx.config,
-        Arc::new(move |repo_name| mgr_for_watch.send_to(repo_name, RepoCommand::FileChanged)),
-    )?;
+    let mut watchers = RepoWatchers::new(Arc::new(move |repo_name| {
+        mgr_for_watch.send_to(repo_name, RepoCommand::FileChanged)
+    }));
+    if let Err(err) = watchers.reload(&ctx.config) {
+        warn!(error = %err, "部分仓库文件监听器启动失败，已跳过异常目录并继续启动");
+    }
 
     let scheduler = manager.spawn_scheduler().context("无法启动定时调度线程")?;
 
@@ -97,9 +99,10 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
         on_end_session: Arc::new(move || {
             allow_exit_for_end.store(true, Ordering::Release);
             if let Some(st) = app_for_end.try_state::<AppState>() {
-                st.shutting_down.store(true, Ordering::Release);
+                st.perform_session_end_cleanup(&app_for_end);
+            } else {
+                app_for_end.exit(0);
             }
-            app_for_end.exit(0);
         }),
     };
 
@@ -134,8 +137,8 @@ pub fn setup_app(app: &mut App, ctx: BootContext) -> Result<(), Box<dyn std::err
         tray: Mutex::new(tray),
         config_op_lock: Mutex::new(()),
         runtime_handles: Mutex::new(Some(RuntimeHandles {
-            scheduler,
-            win_events: win_events_handle,
+            scheduler: Some(scheduler),
+            win_events: Some(win_events_handle),
         })),
         shutting_down: AtomicBool::new(false),
         allow_exit: ctx.allow_exit,

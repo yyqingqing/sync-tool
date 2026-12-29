@@ -9,7 +9,9 @@ pub trait GitPort: Send + Sync {
     fn is_in_broken_git_state(&self) -> bool;
     fn status(&self) -> Result<WorkingTreeChanges, GitError>;
     fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo>;
-    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError>;
+    /// Stage all working-tree changes and commit; returns `Ok(true)` if a commit was created,
+    /// or `Ok(false)` if staging produced an empty diff (e.g. dirty submodule or reverted file).
+    fn stage_all_and_commit(&self, message: &str) -> Result<bool, GitError>;
     fn fetch(&self, remote: &str) -> Result<(), GitError>;
     fn has_local_commits(&self) -> Result<bool, GitError>;
     fn remote_branch_exists(&self, remote: &str, branch: &str) -> Result<bool, GitError>;

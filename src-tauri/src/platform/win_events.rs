@@ -36,6 +36,7 @@ pub enum SystemEvent {
 #[cfg(windows)]
 mod imp {
     use std::ptr;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -53,8 +54,9 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
         MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
-        TranslateMessage, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-        WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST,
+        WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
     };
 
     use super::{PowerLifecycleHooks, SystemEvent};
@@ -66,6 +68,9 @@ mod imp {
     pub const WM_APP_QUIT: u32 = 0x8002;
     pub const WM_APP_SHOW_MAIN: u32 = 0x8003;
 
+    /// Active HWND cleared atomically on `WM_DESTROY` / `Drop` so neither double-destroy nor
+    /// stale `PostMessageW` to a recycled handle can ever occur.
+    static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
     /// Active lifecycle event sender cleared on `SystemEventWindow::drop` so bridge threads exit cleanly.
     static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
     /// Active power/shutdown callbacks cleared on `SystemEventWindow::drop` so no Arc leaks on exit.
@@ -73,16 +78,17 @@ mod imp {
 
     /// Thread-safe handle used to stop the dedicated hidden Win32 lifecycle event loop on exit.
     #[derive(Clone, Copy, Debug)]
-    pub struct WindowHandle(isize);
+    pub struct WindowHandle;
 
     impl WindowHandle {
         pub fn post_quit(self) {
-            if self.0 != 0 {
-                // SAFETY: `PostMessageW` is documented thread-safe. `SystemEventWindow` lives for
-                // the entire duration of the dedicated lifecycle thread and is only destroyed after
-                // `WM_APP_QUIT` breaks the message loop.
+            let hwnd = ACTIVE_HWND.load(Ordering::Acquire);
+            if hwnd != 0 {
+                // SAFETY: `ACTIVE_HWND` is cleared atomically before `DestroyWindow` and inside
+                // `WM_DESTROY`, so a non-zero value points to our live hidden window; `PostMessageW`
+                // is documented thread-safe.
                 unsafe {
-                    PostMessageW(self.0 as HWND, WM_APP_QUIT, 0, 0);
+                    PostMessageW(hwnd as HWND, WM_APP_QUIT, 0, 0);
                 }
             }
         }
@@ -163,6 +169,7 @@ mod imp {
                 clear_static_callbacks();
                 bail!("创建 Windows 隐藏生命周期监听窗口失败");
             }
+            ACTIVE_HWND.store(hwnd as isize, Ordering::Release);
 
             // SAFETY: `hwnd` is a valid top-level window created on this thread.
             let registered =
@@ -175,7 +182,8 @@ mod imp {
         }
 
         pub fn handle(&self) -> WindowHandle {
-            WindowHandle(self.hwnd as isize)
+            let _ = self.hwnd;
+            WindowHandle
         }
 
         pub fn run_message_loop(&self) {
@@ -201,11 +209,14 @@ mod imp {
 
     impl Drop for SystemEventWindow {
         fn drop(&mut self) {
-            if !self.hwnd.is_null() {
-                // SAFETY: `self.hwnd` was registered and created on this exact thread and is destroyed once.
+            let active = ACTIVE_HWND.swap(0, Ordering::AcqRel);
+            if active != 0 {
+                let hwnd = active as HWND;
+                // SAFETY: `active` was swapped from non-zero to 0 once on the owning thread,
+                // guaranteeing `WTSUnRegisterSessionNotification` and `DestroyWindow` run at most once.
                 unsafe {
-                    WTSUnRegisterSessionNotification(self.hwnd);
-                    DestroyWindow(self.hwnd);
+                    WTSUnRegisterSessionNotification(hwnd);
+                    DestroyWindow(hwnd);
                 }
             }
             clear_static_callbacks();
@@ -316,7 +327,19 @@ mod imp {
                 emit_event(SystemEvent::ShowMainWindow);
                 0
             }
+            WM_CLOSE => {
+                // Ignore stray external `WM_CLOSE` so the background lifecycle listener cannot be
+                // prematurely destroyed outside explicit app shutdown.
+                0
+            }
             WM_DESTROY => {
+                let prev = ACTIVE_HWND.swap(0, Ordering::AcqRel);
+                if prev != 0 {
+                    // SAFETY: `prev` is this window's still-valid HWND being destroyed once on its owning thread.
+                    unsafe {
+                        WTSUnRegisterSessionNotification(prev as HWND);
+                    }
+                }
                 // SAFETY: Signals the current lifecycle thread's `GetMessageW` loop to terminate.
                 unsafe {
                     PostQuitMessage(0);

@@ -309,80 +309,9 @@ impl RepoManager {
         self.poll_interval_secs
             .store(new_config.general.poll_interval_seconds, Ordering::Relaxed);
 
-        let mut removed_handles = Vec::new();
-        let removed_names: Vec<String>;
-        {
-            let Ok(mut st) = self.state.lock() else {
-                return;
-            };
-
-            let new_general = new_config.general.clone();
-            let new_safety = new_config.safety.to_rules();
-            let new_machine = new_config.effective_machine_name();
-            let global_changed = st.general != new_general
-                || st.safety_rules != new_safety
-                || st.machine_name != new_machine;
-            let git_env_changed = st.general.git_timeout_seconds != new_general.git_timeout_seconds
-                || st.general.git_path != new_general.git_path;
-
-            let new_names: HashSet<&str> =
-                new_config.repos.iter().map(|r| r.name.as_str()).collect();
-            removed_names = st
-                .workers
-                .keys()
-                .filter(|name| !new_names.contains(name.as_str()))
-                .cloned()
-                .collect();
-
-            for name in &removed_names {
-                if let Some(mut worker) = st.workers.remove(name) {
-                    let _ = worker.tx.send(RepoCommand::Shutdown);
-                    if let Some(handle) = worker.handle.take() {
-                        removed_handles.push(handle);
-                    }
-                }
-                if let Ok(mut snaps) = self.snapshots.lock() {
-                    snaps.remove(name);
-                }
-            }
-
-            let mut new_order = Vec::with_capacity(new_config.repos.len());
-            for repo in &new_config.repos {
-                new_order.push(repo.name.clone());
-                if let Some(existing) = st.workers.get_mut(&repo.name) {
-                    let repo_changed = existing.config != *repo;
-                    if repo_changed || global_changed {
-                        let path_changed = existing.config.path != repo.path;
-                        let new_git = if path_changed || git_env_changed {
-                            Some((self.git_factory)(repo, &new_general))
-                        } else {
-                            None
-                        };
-                        existing.config = repo.clone();
-                        let _ =
-                            existing
-                                .tx
-                                .send(RepoCommand::UpdateRuntime(Box::new(RuntimeUpdate {
-                                    repo: repo.clone(),
-                                    general: new_general.clone(),
-                                    safety: new_safety.clone(),
-                                    machine_name: new_machine.clone(),
-                                    new_git,
-                                })));
-                    }
-                } else {
-                    let worker =
-                        self.spawn_worker(repo, &new_general, &new_safety, &new_machine, clock);
-                    st.workers.insert(repo.name.clone(), worker);
-                }
-            }
-
-            st.repo_order = new_order;
-            st.general = new_general;
-            st.safety_rules = new_safety;
-            st.machine_name = new_machine;
-        }
-
+        // Phase 1: Detach and shut down removed repos first, then join them outside the state lock
+        // so renaming or re-adding a repo on the same path never races on `.git/index.lock`.
+        let (removed_names, removed_handles) = self.detach_removed_workers(new_config);
         for handle in removed_handles {
             let _ = handle.join();
         }
@@ -392,7 +321,87 @@ impl RepoManager {
                 self.notifier.clear_repo_alert(name);
             }
         }
+
+        // Phase 2: Update surviving workers in-band and spawn newly added workers.
+        self.apply_updated_and_added_workers(new_config, clock);
         self.ui_wake.post_refresh();
+    }
+
+    fn detach_removed_workers(&self, new_config: &AppConfig) -> (Vec<String>, Vec<JoinHandle<()>>) {
+        let Ok(mut st) = self.state.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        let new_names: HashSet<&str> = new_config.repos.iter().map(|r| r.name.as_str()).collect();
+        let removed_names: Vec<String> = st
+            .workers
+            .keys()
+            .filter(|name| !new_names.contains(name.as_str()))
+            .cloned()
+            .collect();
+
+        let mut removed_handles = Vec::new();
+        for name in &removed_names {
+            if let Some(mut worker) = st.workers.remove(name) {
+                let _ = worker.tx.send(RepoCommand::Shutdown);
+                if let Some(handle) = worker.handle.take() {
+                    removed_handles.push(handle);
+                }
+            }
+            if let Ok(mut snaps) = self.snapshots.lock() {
+                snaps.remove(name);
+            }
+        }
+        (removed_names, removed_handles)
+    }
+
+    fn apply_updated_and_added_workers(&self, new_config: &AppConfig, clock: ClockSnapshot) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+
+        let new_general = new_config.general.clone();
+        let new_safety = new_config.safety.to_rules();
+        let new_machine = new_config.effective_machine_name();
+        let global_changed = st.general != new_general
+            || st.safety_rules != new_safety
+            || st.machine_name != new_machine;
+        let git_env_changed = st.general.git_timeout_seconds != new_general.git_timeout_seconds
+            || st.general.git_path != new_general.git_path;
+
+        let mut new_order = Vec::with_capacity(new_config.repos.len());
+        for repo in &new_config.repos {
+            new_order.push(repo.name.clone());
+            if let Some(existing) = st.workers.get_mut(&repo.name) {
+                let repo_changed = existing.config != *repo;
+                if repo_changed || global_changed {
+                    let path_changed = existing.config.path != repo.path;
+                    let new_git = if path_changed || git_env_changed {
+                        Some((self.git_factory)(repo, &new_general))
+                    } else {
+                        None
+                    };
+                    existing.config = repo.clone();
+                    let _ = existing
+                        .tx
+                        .send(RepoCommand::UpdateRuntime(Box::new(RuntimeUpdate {
+                            repo: repo.clone(),
+                            general: new_general.clone(),
+                            safety: new_safety.clone(),
+                            machine_name: new_machine.clone(),
+                            new_git,
+                        })));
+                }
+            } else {
+                let worker =
+                    self.spawn_worker(repo, &new_general, &new_safety, &new_machine, clock);
+                st.workers.insert(repo.name.clone(), worker);
+            }
+        }
+
+        st.repo_order = new_order;
+        st.general = new_general;
+        st.safety_rules = new_safety;
+        st.machine_name = new_machine;
     }
 
     fn prune_ledger_entries(&self, removed_names: &[String]) {
@@ -457,9 +466,6 @@ impl RepoManager {
             if snap.status == RepoStatusKind::OfflinePending {
                 return true;
             }
-            if worker.config.strategy == crate::domain::model::CommitStrategy::Assist {
-                return false;
-            }
             worker.pending_dirty.load(Ordering::Acquire)
                 || matches!(snap.status, RepoStatusKind::Dirty | RepoStatusKind::Syncing)
         })
@@ -523,21 +529,48 @@ impl RepoManager {
 
     /// Gracefully stop all repository worker threads and wait for in-flight Git/state writes.
     pub fn shutdown_and_join(&self) {
-        let handles: Vec<JoinHandle<()>> = {
-            let Ok(mut st) = self.state.lock() else {
-                return;
-            };
-            st.workers
-                .values_mut()
-                .filter_map(|worker| {
-                    let _ = worker.tx.send(RepoCommand::Shutdown);
-                    worker.handle.take()
-                })
-                .collect()
-        };
+        let handles = self.send_shutdown_to_all();
         for handle in handles {
             let _ = handle.join();
         }
+    }
+
+    /// Bounded shutdown used during Windows `WM_ENDSESSION`: signals all workers to stop and waits
+    /// up to `timeout` for in-flight writes to drain cleanly without stalling OS termination.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) {
+        let handles = self.send_shutdown_to_all();
+        if handles.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut remaining = handles;
+        while !remaining.is_empty() && Instant::now() < deadline {
+            let mut still_running = Vec::new();
+            for handle in remaining {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    still_running.push(handle);
+                }
+            }
+            remaining = still_running;
+            if !remaining.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn send_shutdown_to_all(&self) -> Vec<JoinHandle<()>> {
+        let Ok(mut st) = self.state.lock() else {
+            return Vec::new();
+        };
+        st.workers
+            .values_mut()
+            .filter_map(|worker| {
+                let _ = worker.tx.send(RepoCommand::Shutdown);
+                worker.handle.take()
+            })
+            .collect()
     }
 
     pub fn snapshots_ordered(&self) -> Vec<RepoStatusSnapshot> {
@@ -642,7 +675,7 @@ impl RepoWorker {
                 RepoCommand::StrategyTick(clock) => self.handle_strategy_tick(clock),
                 RepoCommand::BackgroundPoll => {
                     if !self.paused {
-                        self.run_sync(false, ClockSnapshot::current());
+                        let _ = self.run_sync(false, ClockSnapshot::current(), false);
                     }
                 }
                 RepoCommand::SessionFlush => self.handle_session_flush(),
@@ -669,22 +702,25 @@ impl RepoWorker {
             && self.git.status().is_ok_and(|changes| !changes.is_empty());
 
         if startup_dirty {
-            match self
+            let action = self
                 .tracker
-                .on_startup_dirty(startup_clock, self.general.catch_up_missed_schedule)
-            {
+                .on_startup_dirty(startup_clock, self.general.catch_up_missed_schedule);
+            self.persist_scheduled_slot_if_changed();
+            match action {
                 StrategyAction::CommitAndSync => {
                     info!(repo = %self.repo.name, "启动检测到残留改动且已错过最近定点，自动补打 1 次");
-                    self.run_sync(true, startup_clock);
+                    let _ = self.run_sync(true, startup_clock, false);
                     return;
                 }
                 _ => {
                     info!(repo = %self.repo.name, "启动检测到残留未提交改动，已接管脏状态");
                 }
             }
+        } else if self.tracker.advance_clean_slot(startup_clock).is_some() {
+            self.persist_scheduled_slot_if_changed();
         }
 
-        self.run_sync(false, startup_clock);
+        let _ = self.run_sync(false, startup_clock, false);
     }
 
     fn handle_update_runtime(
@@ -695,6 +731,12 @@ impl RepoWorker {
         machine_name: String,
         new_git: Option<Arc<dyn GitPort>>,
     ) {
+        let path_changed = self.repo.path != repo.path;
+        let ref_or_env_changed = path_changed
+            || self.repo.remote != repo.remote
+            || self.repo.branch != repo.branch
+            || new_git.is_some();
+
         self.tracker.update_policy(repo.to_strategy_policy());
         self.repo = repo;
         self.general = general;
@@ -713,8 +755,25 @@ impl RepoWorker {
             entry.strategy_label = self.repo.strategy.display_name().to_string();
         }
         self.notifier.clear_repo_alert(&self.repo.name);
+
+        if path_changed {
+            self.tracker.mark_clean();
+            self.paused = false;
+            self.pause_reason = None;
+            self.update_ledger(|entry| {
+                entry.paused = false;
+                entry.pause_reason = None;
+            });
+            info!(repo = %self.repo.name, "仓库路径已变更，重置计时器并重新探测");
+            self.handle_startup(ClockSnapshot::current());
+            return;
+        }
+
         info!(repo = %self.repo.name, "已热更新仓库运行时配置（保留计时器状态）");
         self.ui_wake.post_refresh();
+        if ref_or_env_changed && !self.paused {
+            let _ = self.run_sync(false, ClockSnapshot::current(), false);
+        }
     }
 
     fn handle_set_paused(&mut self, paused: bool) {
@@ -735,7 +794,7 @@ impl RepoWorker {
                 entry.pause_reason = None;
             });
             self.set_status(RepoStatusKind::Synced, "已恢复自动同步", false);
-            self.run_sync(false, ClockSnapshot::current());
+            let _ = self.run_sync(false, ClockSnapshot::current(), false);
         }
     }
 
@@ -772,20 +831,34 @@ impl RepoWorker {
         if self.paused {
             return;
         }
-        match self.tracker.on_tick(clock) {
+        let prev_slot = self.tracker.last_scheduled_slot().map(str::to_string);
+        let action = self.tracker.on_tick(clock);
+        if self.tracker.last_scheduled_slot() != prev_slot.as_deref() {
+            self.persist_scheduled_slot_if_changed();
+        }
+        match action {
             StrategyAction::None => {}
-            StrategyAction::CommitAndSync => self.run_sync(true, clock),
-            StrategyAction::PullOrPushManual => self.run_sync(false, clock),
+            StrategyAction::CommitAndSync => {
+                let _ = self.run_sync(true, clock, false);
+            }
+            StrategyAction::PullOrPushManual => {
+                let _ = self.run_sync(false, clock, false);
+            }
             StrategyAction::RemindDirty => {
-                let detail = "存在未提交改动（只拉推模式，请手动提交）";
-                warn!(repo = %self.repo.name, "assist 策略：存在长期未提交改动，等待用户手动提交");
-                self.set_status(RepoStatusKind::Dirty, detail, false);
-                self.notifier.notify(&UserAlert {
-                    repo: self.repo.name.clone(),
-                    kind: AlertKind::RemindDirty,
-                    title: format!("sync-tool · {} 有未提交改动", self.repo.name),
-                    body: detail.to_string(),
-                });
+                // Verify real working-tree state and push any manual commits first so committed
+                // assist repos do not emit false reminders and `NotReady`/`Conflict` are preserved.
+                let status = self.run_sync(false, clock, false);
+                if status == RepoStatusKind::Dirty {
+                    let detail = "存在未提交改动（只拉推模式，请手动提交）";
+                    warn!(repo = %self.repo.name, "assist 策略：存在长期未提交改动，等待用户手动提交");
+                    self.set_status(RepoStatusKind::Dirty, detail, false);
+                    self.notifier.notify(&UserAlert {
+                        repo: self.repo.name.clone(),
+                        kind: AlertKind::RemindDirty,
+                        title: format!("sync-tool · {} 有未提交改动", self.repo.name),
+                        body: detail.to_string(),
+                    });
+                }
             }
         }
     }
@@ -796,25 +869,33 @@ impl RepoWorker {
         }
         let clock = ClockSnapshot::current();
         match self.tracker.on_session_flush(clock.now) {
-            StrategyAction::CommitAndSync => self.run_sync(true, clock),
-            StrategyAction::PullOrPushManual => self.run_sync(false, clock),
+            StrategyAction::CommitAndSync => {
+                let _ = self.run_sync(true, clock, false);
+            }
+            StrategyAction::PullOrPushManual => {
+                let _ = self.run_sync(false, clock, false);
+            }
             StrategyAction::RemindDirty => {
-                let detail = "离开前提醒：存在未提交改动（请手动提交）";
-                warn!(repo = %self.repo.name, "会话结束提醒：仓库存在未提交改动");
-                self.set_status(RepoStatusKind::Dirty, detail, false);
-                self.notifier.notify(&UserAlert {
-                    repo: self.repo.name.clone(),
-                    kind: AlertKind::RemindDirty,
-                    title: format!("sync-tool · {} 离开前未提交提醒", self.repo.name),
-                    body: detail.to_string(),
-                });
+                let status = self.run_sync(false, clock, false);
+                if status == RepoStatusKind::Dirty {
+                    let detail = "离开前提醒：存在未提交改动（请手动提交）";
+                    warn!(repo = %self.repo.name, "会话结束提醒：仓库存在未提交改动");
+                    self.set_status(RepoStatusKind::Dirty, detail, false);
+                    self.notifier.notify(&UserAlert {
+                        repo: self.repo.name.clone(),
+                        kind: AlertKind::RemindDirty,
+                        title: format!("sync-tool · {} 离开前未提交提醒", self.repo.name),
+                        body: detail.to_string(),
+                    });
+                }
             }
             StrategyAction::None => {}
         }
     }
 
     /// Bounded sleep/shutdown flush: skips clean/paused repos with zero Git or network calls,
-    /// skips expired commands after timeout, and avoids popping toasts while powering off.
+    /// skips expired commands after timeout, pushes manual commits on assist repos, and suppresses
+    /// transient desktop toasts while powering off.
     fn handle_power_flush(&mut self, ack: Sender<()>, cancelled: Arc<AtomicBool>) {
         let _ack_guard = AckOnDrop(Some(ack));
         if self.paused || cancelled.load(Ordering::Acquire) {
@@ -830,17 +911,23 @@ impl RepoWorker {
         let clock = ClockSnapshot::current();
         if is_dirty {
             match self.tracker.on_session_flush(clock.now) {
-                StrategyAction::CommitAndSync => self.run_sync(true, clock),
-                StrategyAction::PullOrPushManual => self.run_sync(false, clock),
+                StrategyAction::CommitAndSync => {
+                    let _ = self.run_sync(true, clock, true);
+                }
+                StrategyAction::PullOrPushManual => {
+                    let _ = self.run_sync(false, clock, true);
+                }
                 StrategyAction::RemindDirty => {
-                    let detail = "离开前提醒：存在未提交改动（请手动提交）";
-                    warn!(repo = %self.repo.name, "关机/休眠前检测到 assist 仓库存在未提交改动");
-                    self.set_status(RepoStatusKind::Dirty, detail, false);
+                    // Never auto-commit assist repos; still push any manual commits made before sleep/shutdown.
+                    let status = self.run_sync(false, clock, true);
+                    if status == RepoStatusKind::Dirty {
+                        warn!(repo = %self.repo.name, "关机/休眠前检测到 assist 仓库存在未提交改动");
+                    }
                 }
                 StrategyAction::None => {}
             }
         } else if is_offline_pending {
-            self.run_sync(false, clock);
+            let _ = self.run_sync(false, clock, true);
         }
     }
 
@@ -863,10 +950,32 @@ impl RepoWorker {
         self.notifier.clear_repo_alert(&self.repo.name);
         let allow_auto_commit =
             matches!(self.tracker.on_manual_sync(), StrategyAction::CommitAndSync);
-        self.run_sync(allow_auto_commit, ClockSnapshot::current());
+        let _ = self.run_sync(allow_auto_commit, ClockSnapshot::current(), false);
     }
 
-    fn run_sync(&mut self, allow_auto_commit: bool, clock: ClockSnapshot) {
+    fn persist_scheduled_slot_if_changed(&self) {
+        let Some(slot) = self.tracker.last_scheduled_slot().map(str::to_string) else {
+            return;
+        };
+        let needs_write = self.ledger.lock().ok().is_none_or(|l| {
+            l.repos
+                .get(&self.repo.name)
+                .and_then(|e| e.last_scheduled_slot.as_deref())
+                != Some(slot.as_str())
+        });
+        if needs_write {
+            self.update_ledger(|entry| {
+                entry.last_scheduled_slot = Some(slot);
+            });
+        }
+    }
+
+    fn run_sync(
+        &mut self,
+        allow_auto_commit: bool,
+        clock: ClockSnapshot,
+        suppress_notifications: bool,
+    ) -> RepoStatusKind {
         self.set_status(RepoStatusKind::Syncing, "正在检查状态与同步...", false);
         let ctx = SyncContext {
             repo: &self.repo,
@@ -915,11 +1024,14 @@ impl RepoWorker {
         let detail = outcome.detail;
         self.set_status(status, detail.clone(), record_sync_time);
 
-        if status == RepoStatusKind::Synced {
-            self.notifier.clear_repo_alert(&self.repo.name);
-        } else if let Some(alert) = build_status_alert(&self.repo.name, status, &detail) {
-            self.notifier.notify(&alert);
+        if !suppress_notifications {
+            if status == RepoStatusKind::Synced {
+                self.notifier.clear_repo_alert(&self.repo.name);
+            } else if let Some(alert) = build_status_alert(&self.repo.name, status, &detail) {
+                self.notifier.notify(&alert);
+            }
         }
+        status
     }
 
     /// Serialize in-memory ledger mutation and atomic disk write under the same lock

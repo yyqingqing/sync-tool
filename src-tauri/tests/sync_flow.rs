@@ -95,12 +95,12 @@ impl GitPort for MockGitPort {
         self.state.lock().expect("mock lock").file_sizes.clone()
     }
 
-    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+    fn stage_all_and_commit(&self, message: &str) -> Result<bool, GitError> {
         let mut st = self.state.lock().expect("mock lock");
         st.calls.push(format!("commit:{message}"));
         st.changes = WorkingTreeChanges::default();
         st.has_local_commits = true;
-        Ok(())
+        Ok(true)
     }
 
     fn fetch(&self, remote: &str) -> Result<(), GitError> {
@@ -1243,7 +1243,7 @@ impl GitPort for SlowFetchGit {
     fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
         self.inner.measure_file_sizes(rel_paths)
     }
-    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+    fn stage_all_and_commit(&self, message: &str) -> Result<bool, GitError> {
         self.inner.stage_all_and_commit(message)
     }
     fn fetch(&self, remote: &str) -> Result<(), GitError> {
@@ -1424,7 +1424,7 @@ impl GitPort for BlockingPollGit {
     fn measure_file_sizes(&self, rel_paths: &[String]) -> Vec<FileSizeInfo> {
         self.inner.measure_file_sizes(rel_paths)
     }
-    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+    fn stage_all_and_commit(&self, message: &str) -> Result<bool, GitError> {
         self.inner.stage_all_and_commit(message)
     }
     fn fetch(&self, remote: &str) -> Result<(), GitError> {
@@ -1791,4 +1791,157 @@ fn w1_config_validation_rejects_bad_names_paths_and_git_flag_injection() {
     example_cfg
         .validate()
         .expect("config.example.toml must pass validation");
+}
+
+#[test]
+fn w2_mid_rebase_detached_head_reports_conflict_not_not_ready() {
+    let git = MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            path_exists: true,
+            is_git_repo: true,
+            current_branch: None,
+            detached_head: true,
+            remotes: vec!["origin".into()],
+            has_user_name: true,
+            has_user_email: true,
+        },
+        broken_state: true,
+        ..Default::default()
+    });
+    let repo = default_repo();
+    let safety = default_safety();
+
+    let outcome = execute_linear_sync(&git, &make_ctx(&repo, &safety, true));
+    assert_eq!(
+        outcome.status,
+        RepoStatusKind::Conflict,
+        "interrupted rebase with detached HEAD must surface Conflict instead of NotReady"
+    );
+    assert!(git.calls().is_empty());
+}
+
+#[test]
+fn w2_assist_manual_commit_pushes_on_flush_without_false_reminder() {
+    use sync_tool::app::manager::ManagerPorts;
+    use sync_tool::domain::model::UserAlert;
+    use sync_tool::domain::ports::NotificationPort;
+
+    struct VecNotifier(Mutex<Vec<UserAlert>>);
+    impl NotificationPort for VecNotifier {
+        fn notify(&self, alert: &UserAlert) {
+            self.0.lock().expect("alert lock").push(alert.clone());
+        }
+        fn clear_repo_alert(&self, _repo: &str) {}
+    }
+
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        changes: WorkingTreeChanges {
+            modified: vec!["feature.rs".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+    let notifier = Arc::new(VecNotifier(Mutex::new(Vec::new())));
+
+    let config = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![RepoConfig {
+            name: "code".into(),
+            strategy: CommitStrategy::Assist,
+            remind_dirty_minutes: 30,
+            ..default_repo()
+        }],
+    };
+
+    let manager = RepoManager::start_with_ports(
+        &config,
+        ManagerPorts {
+            git_factory: factory,
+            state_store: Arc::new(MemoryStateStore::new(AppStateLedger::default())),
+            ui_wake: Arc::new(NoopWake),
+            notifier: Arc::clone(&notifier) as Arc<dyn NotificationPort>,
+        },
+        ClockSnapshot::current(),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Dirty
+    }));
+
+    // User manually commits via CLI while `.git` changes are ignored by watcher:
+    // working tree is now clean and HEAD is 1 commit ahead of remote.
+    {
+        let mut st = git.state.lock().expect("git lock");
+        st.changes = WorkingTreeChanges::default();
+        st.divergence = Some(BranchDivergence {
+            ahead: 1,
+            behind: 0,
+        });
+    }
+
+    // Lock-screen SessionFlush must push the manual commit and NOT emit a false RemindDirty alert.
+    manager.broadcast(RepoCommand::SessionFlush);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Synced
+    }));
+    manager.shutdown_and_join();
+
+    assert!(
+        git.calls().iter().any(|c| c == "push:origin/main"),
+        "expected manual commit push on SessionFlush, calls: {:?}",
+        git.calls()
+    );
+    assert!(
+        notifier.0.lock().expect("alert lock").is_empty(),
+        "already-committed assist repo must not emit false RemindDirty alerts"
+    );
+}
+
+#[test]
+fn w2_hot_reload_rechecks_repo_immediately_when_branch_is_fixed() {
+    let git = Arc::new(MockGitPort::new(MockGitState {
+        inspection: RepoInspection {
+            path_exists: true,
+            is_git_repo: true,
+            current_branch: Some("develop".into()),
+            detached_head: false,
+            remotes: vec!["origin".into()],
+            has_user_name: true,
+            has_user_email: true,
+        },
+        ..Default::default()
+    }));
+    let git_clone = Arc::clone(&git);
+    let factory: GitFactory = Arc::new(move |_, _| Arc::clone(&git_clone) as Arc<dyn GitPort>);
+
+    let initial = AppConfig {
+        general: GeneralConfig::default(),
+        safety: SafetyConfig::default(),
+        repos: vec![default_repo()],
+    };
+    let manager = RepoManager::start(
+        &initial,
+        factory,
+        Arc::new(MemoryStateStore::new(AppStateLedger::default())),
+        Arc::new(NoopWake),
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::NotReady
+    }));
+
+    // Fix target branch to match actual branch -> hot reload must immediately re-probe to Synced.
+    let updated = AppConfig {
+        repos: vec![RepoConfig {
+            branch: "develop".into(),
+            ..default_repo()
+        }],
+        ..initial
+    };
+    manager.reload_config(&updated);
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.snapshots_ordered()[0].status == RepoStatusKind::Synced
+    }));
+    manager.shutdown_and_join();
 }

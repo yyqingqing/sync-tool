@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -64,14 +64,19 @@ impl GitCliAdapter {
     }
 
     fn run(&self, args: &[&str]) -> Result<String, GitError> {
-        self.run_in_dir(Some(&self.repo_path), true, args)
+        self.run_in_dir_with_stdin(Some(&self.repo_path), true, args, None)
     }
 
-    fn run_in_dir(
+    fn run_with_stdin(&self, args: &[&str], stdin_data: &[u8]) -> Result<String, GitError> {
+        self.run_in_dir_with_stdin(Some(&self.repo_path), true, args, Some(stdin_data))
+    }
+
+    fn run_in_dir_with_stdin(
         &self,
         dir: Option<&Path>,
         disable_quotepath: bool,
         args: &[&str],
+        stdin_data: Option<&[u8]>,
     ) -> Result<String, GitError> {
         let mut cmd = Command::new(&self.git_bin);
         if let Some(work_dir) = dir {
@@ -81,7 +86,11 @@ impl GitCliAdapter {
             cmd.args(["-c", "core.quotepath=false"]);
         }
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -98,17 +107,30 @@ impl GitCliAdapter {
                 GitError::SpawnFailed(e.to_string())
             }
         })?;
+
+        let stdin_writer = stdin_data.and_then(|bytes| {
+            let mut pipe = child.stdin.take()?;
+            let payload = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&payload);
+            }))
+        });
+
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
         // Drain stdout/stderr concurrently with a bounded cap to avoid pipe deadlocks and OOM.
-        let (stdout_tx, stdout_rx) = bounded::<String>(1);
+        let (stdout_tx, stdout_rx) = bounded::<(String, bool)>(1);
         let stdout_reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(out) = stdout_pipe {
-                let _ = out.take(MAX_GIT_OUTPUT_BYTES).read_to_end(&mut buf);
+                let _ = out.take(MAX_GIT_OUTPUT_BYTES + 1).read_to_end(&mut buf);
             }
-            let _ = stdout_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let truncated = (buf.len() as u64) > MAX_GIT_OUTPUT_BYTES;
+            if truncated {
+                buf.truncate(MAX_GIT_OUTPUT_BYTES as usize);
+            }
+            let _ = stdout_tx.send((String::from_utf8_lossy(&buf).into_owned(), truncated));
         });
 
         let (stderr_tx, stderr_rx) = bounded::<String>(1);
@@ -131,10 +153,15 @@ impl GitCliAdapter {
                 break status;
             }
             if start.elapsed() >= self.timeout {
+                let pid = child.id();
+                terminate_process_tree(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 reclaim_reader_bounded(stdout_rx, stdout_reader, &args_joined, "stdout");
                 reclaim_reader_bounded(stderr_rx, stderr_reader, &args_joined, "stderr");
+                if let Some(writer) = stdin_writer {
+                    let _ = writer.join();
+                }
                 return Err(GitError::Timeout {
                     args: args_joined,
                     timeout_secs: self.timeout.as_secs(),
@@ -143,16 +170,26 @@ impl GitCliAdapter {
             std::thread::sleep(Duration::from_millis(25));
         };
 
-        let stdout = stdout_rx.recv().unwrap_or_default();
+        let (stdout, stdout_truncated) = stdout_rx.recv().unwrap_or_default();
         let stderr = stderr_rx.recv().unwrap_or_default();
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();
+        if let Some(writer) = stdin_writer {
+            let _ = writer.join();
+        }
 
         if !status.success() {
             return Err(GitError::CommandFailed {
                 args: args_joined,
                 code: status.code(),
                 stderr: stderr.trim().to_string(),
+            });
+        }
+        if stdout_truncated {
+            return Err(GitError::CommandFailed {
+                args: args_joined,
+                code: status.code(),
+                stderr: "git 输出超出 16 MiB 安全上限，已中止以防遗漏文件检查".to_string(),
             });
         }
 
@@ -198,8 +235,26 @@ impl GitCliAdapter {
     }
 }
 
-fn reclaim_reader_bounded(
-    rx: crossbeam_channel::Receiver<String>,
+fn terminate_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+fn reclaim_reader_bounded<T>(
+    rx: crossbeam_channel::Receiver<T>,
     handle: std::thread::JoinHandle<()>,
     args: &str,
     stream: &str,
@@ -367,10 +422,22 @@ impl GitPort for GitCliAdapter {
         sizes
     }
 
-    fn stage_all_and_commit(&self, message: &str) -> Result<(), GitError> {
+    fn stage_all_and_commit(&self, message: &str) -> Result<bool, GitError> {
         self.run(&["add", "-A"])?;
-        self.run(&["commit", "-m", message])?;
-        Ok(())
+        let has_staged = if self.has_local_commits()? {
+            match self.run(&["diff", "--cached", "--quiet"]) {
+                Ok(_) => false,
+                Err(GitError::CommandFailed { code: Some(1), .. }) => true,
+                Err(e) => return Err(e),
+            }
+        } else {
+            !self.run(&["ls-files", "--cached"])?.trim().is_empty()
+        };
+        if !has_staged {
+            return Ok(false);
+        }
+        self.run_with_stdin(&["commit", "-F", "-"], message.as_bytes())?;
+        Ok(true)
     }
 
     fn fetch(&self, remote: &str) -> Result<(), GitError> {
@@ -519,14 +586,29 @@ pub fn parse_porcelain_z(raw: &str) -> WorkingTreeChanges {
 
         if is_rename_or_copy {
             let old_path = entries.next().unwrap_or_default();
-            let display = if old_path.is_empty() {
-                path.clone()
+            if bytes[1] == b'D' {
+                // Staged rename/copy subsequently deleted in worktree: only `RD` removes a tracked file.
+                if bytes[0] == b'R' {
+                    let target = if old_path.is_empty() {
+                        path
+                    } else {
+                        old_path.to_string()
+                    };
+                    changes.deleted.push(target);
+                }
             } else {
-                format!("{old_path} -> {path}")
-            };
-            changes.renamed.push(display);
-            changes.renamed_target_paths.push(path);
-        } else if status == "??" || (bytes[0] == b'A' && bytes[1] != b'D') {
+                let display = if old_path.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{old_path} -> {path}")
+                };
+                changes.renamed.push(display);
+                changes.renamed_target_paths.push(path);
+            }
+        } else if matches!(status, "AD" | "CD") {
+            // Newly staged file deleted from worktree before committing: net no-op on `git add -A`.
+            continue;
+        } else if status == "??" || bytes[0] == b'A' {
             changes.added.push(path);
         } else if bytes[0] == b'D' || bytes[1] == b'D' {
             changes.deleted.push(path);
@@ -551,6 +633,7 @@ mod tests {
             "AM 新增并修改.md\0",
             " D 旧草稿.md\0",
             "AD 暂存后删除.md\0",
+            "RD 重命名后删除.md\0原路径.md\0",
         );
         let changes = parse_porcelain_z(raw);
         assert_eq!(changes.added, vec!["1-4 传输 与 熔断.md", "新增并修改.md"]);
@@ -560,7 +643,7 @@ mod tests {
             vec!["目录/旧名称.md -> 目录/新名称 笔记.md"]
         );
         assert_eq!(changes.renamed_target_paths, vec!["目录/新名称 笔记.md"]);
-        assert_eq!(changes.deleted, vec!["旧草稿.md", "暂存后删除.md"]);
+        assert_eq!(changes.deleted, vec!["旧草稿.md", "原路径.md"]);
         assert!(
             changes
                 .changed_content_paths()

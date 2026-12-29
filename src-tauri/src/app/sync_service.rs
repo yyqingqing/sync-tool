@@ -71,16 +71,6 @@ pub fn execute_linear_sync(git: &dyn GitPort, ctx: &SyncContext<'_>) -> SyncOutc
         return early;
     }
 
-    if git.is_in_broken_git_state() {
-        warn!(repo = %ctx.repo.name, "仓库处于未完成的 MERGE/REBASE 状态，跳过自动同步");
-        return SyncOutcome::ok(
-            RepoStatusKind::Conflict,
-            "仓库处于未完成合并/变基状态，请人工处理",
-            false,
-            false,
-        );
-    }
-
     // Step 1: Inspect working tree.
     let changes = match git.status() {
         Ok(c) => c,
@@ -118,9 +108,14 @@ pub fn execute_linear_sync(git: &dyn GitPort, ctx: &SyncContext<'_>) -> SyncOutc
     // Step 2: Commit-First (only when strategy permits auto-commit).
     if working_tree_dirty && ctx.allow_auto_commit {
         match commit_local_changes(git, ctx, &changes) {
-            Ok(()) => {
+            Ok(true) => {
                 working_tree_dirty = false;
                 committed = true;
+            }
+            Ok(false) => {
+                // Staging yielded no commit diff (e.g., dirty submodule or file reverted to HEAD).
+                info!(repo = %ctx.repo.name, "暂存后无有效提交差异，跳过空提交");
+                working_tree_dirty = git.status().is_ok_and(|c| !c.is_empty());
             }
             Err(outcome) => return outcome,
         }
@@ -167,6 +162,18 @@ fn check_git_ready(git: &dyn GitPort, ctx: &SyncContext<'_>) -> Option<SyncOutco
         }
     };
 
+    // Check broken MERGE/REBASE/CHERRY-PICK/REVERT states right after verifying repo root
+    // and BEFORE evaluating `detached_head`, because an interrupted rebase detaches HEAD.
+    if inspection.path_exists && inspection.is_git_repo && git.is_in_broken_git_state() {
+        warn!(repo = %ctx.repo.name, "仓库处于未完成的 MERGE/REBASE 状态，跳过自动同步");
+        return Some(SyncOutcome::ok(
+            RepoStatusKind::Conflict,
+            "仓库处于未完成合并/变基状态，请人工处理",
+            false,
+            false,
+        ));
+    }
+
     let require_identity = ctx.allow_auto_commit || ctx.repo.strategy != CommitStrategy::Assist;
     if let Err(reason) = evaluate_readiness(
         &inspection,
@@ -186,7 +193,7 @@ fn commit_local_changes(
     git: &dyn GitPort,
     ctx: &SyncContext<'_>,
     changes: &crate::domain::model::WorkingTreeChanges,
-) -> Result<(), SyncOutcome> {
+) -> Result<bool, SyncOutcome> {
     let content_paths = changes.changed_content_paths();
     let file_sizes = git.measure_file_sizes(&content_paths);
     if let Err(violation) = evaluate_safety(changes, &file_sizes, ctx.safety) {
@@ -210,10 +217,11 @@ fn commit_local_changes(
         time: &time,
     });
     match git.stage_all_and_commit(&msg) {
-        Ok(()) => {
+        Ok(true) => {
             info!(repo = %ctx.repo.name, count = changes.total_count(), "已完成本地汇总提交");
-            Ok(())
+            Ok(true)
         }
+        Ok(false) => Ok(false),
         Err(e) => {
             error!(repo = %ctx.repo.name, error = %e, "本地提交失败");
             Err(SyncOutcome::ok(

@@ -133,6 +133,9 @@ pub fn parse_hh_mm(input: &str) -> Result<(u8, u8), String> {
     Ok((hour, minute))
 }
 
+/// Minimum cooldown before `Session` retries auto-commit after a non-pausing failure.
+const SESSION_FAILURE_BACKOFF: Duration = Duration::from_secs(300);
+
 /// Stateful per-repository commit cadence controller.
 #[derive(Debug)]
 pub struct StrategyTracker {
@@ -144,11 +147,13 @@ pub struct StrategyTracker {
 
     first_dirty_at: Option<Instant>,
     last_dirty_at: Option<Instant>,
-    /// Confirmed scheduled slot persisted after a commit actually succeeds.
+    /// Last `Session` auto-commit attempt from `on_tick`, preventing 15s busy loops on error.
+    last_session_attempt_at: Option<Instant>,
+    /// Confirmed scheduled slot persisted after a commit actually succeeds or a clean slot passes.
     last_scheduled_slot: Option<String>,
     /// Pending scheduled slot awaiting commit confirmation.
     pending_scheduled_slot: Option<String>,
-    /// Last live-tick slot attempted, preventing 15s spam within the same minute on error.
+    /// Last live-tick slot attempted, preventing 15s spam within the same slot on error.
     last_tick_attempt_slot: Option<String>,
     last_reminded_at: Option<Instant>,
 }
@@ -165,6 +170,7 @@ impl StrategyTracker {
             ),
             first_dirty_at: None,
             last_dirty_at: None,
+            last_session_attempt_at: None,
             last_scheduled_slot: None,
             pending_scheduled_slot: None,
             last_tick_attempt_slot: None,
@@ -218,17 +224,39 @@ impl StrategyTracker {
             self.first_dirty_at = Some(now);
         }
         self.last_dirty_at = Some(now);
+        self.last_session_attempt_at = None;
     }
 
     pub fn mark_clean(&mut self) {
         self.first_dirty_at = None;
         self.last_dirty_at = None;
+        self.last_session_attempt_at = None;
         self.last_reminded_at = None;
     }
 
+    /// Advance `last_scheduled_slot` when a scheduled repository is clean (or newly initialized),
+    /// returning `Some(slot)` if the confirmed slot advanced and should be persisted.
+    pub fn advance_clean_slot(&mut self, clock: ClockSnapshot) -> Option<&str> {
+        if self.strategy != CommitStrategy::Scheduled || self.is_dirty() {
+            return None;
+        }
+        let recent_slot = clock.most_recent_passed_slot(&self.schedule_slots)?;
+        let already_covered = self
+            .last_scheduled_slot
+            .as_deref()
+            .is_some_and(|recorded| recorded >= recent_slot.as_str());
+        if already_covered {
+            return None;
+        }
+        self.last_scheduled_slot = Some(recent_slot);
+        self.last_scheduled_slot.as_deref()
+    }
+
     /// Handle leftover uncommitted changes detected at application startup.
-    /// - `Scheduled`: if `catch_up_missed` is enabled and the most recent passed slot has not been
-    ///   confirmed yet, returns `CommitAndSync` and stages that slot as pending until commit succeeds.
+    /// - `Scheduled`: if `catch_up_missed` is enabled and a previously tracked repository has a
+    ///   passed slot newer than `last_scheduled_slot`, returns `CommitAndSync` and stages that slot
+    ///   as pending until commit succeeds. Brand-new repos (`last_scheduled_slot == None`) establish
+    ///   their baseline without prematurely committing pre-existing WIP.
     /// - `Session` / `Assist`: adopts the dirty state and begins countdowns cleanly.
     pub fn on_startup_dirty(
         &mut self,
@@ -237,22 +265,21 @@ impl StrategyTracker {
     ) -> StrategyAction {
         self.mark_dirty(clock.now);
         match self.strategy {
-            CommitStrategy::Scheduled if catch_up_missed => {
-                if let Some(recent_slot) = clock.most_recent_passed_slot(&self.schedule_slots) {
-                    let already_covered = self
-                        .last_scheduled_slot
-                        .as_deref()
-                        .is_some_and(|recorded| recorded >= recent_slot.as_str());
-                    if !already_covered {
-                        self.pending_scheduled_slot = Some(recent_slot);
-                        return StrategyAction::CommitAndSync;
-                    }
+            CommitStrategy::Scheduled => {
+                let Some(recent_slot) = clock.most_recent_passed_slot(&self.schedule_slots) else {
+                    return StrategyAction::None;
+                };
+                let Some(recorded) = self.last_scheduled_slot.as_deref() else {
+                    self.last_scheduled_slot = Some(recent_slot);
+                    return StrategyAction::None;
+                };
+                if catch_up_missed && recorded < recent_slot.as_str() {
+                    self.pending_scheduled_slot = Some(recent_slot);
+                    return StrategyAction::CommitAndSync;
                 }
                 StrategyAction::None
             }
-            CommitStrategy::Scheduled | CommitStrategy::Session | CommitStrategy::Assist => {
-                StrategyAction::None
-            }
+            CommitStrategy::Session | CommitStrategy::Assist => StrategyAction::None,
         }
     }
 
@@ -262,31 +289,40 @@ impl StrategyTracker {
                 let (Some(first), Some(last)) = (self.first_dirty_at, self.last_dirty_at) else {
                     return StrategyAction::None;
                 };
-                if clock.now.saturating_duration_since(last) >= self.idle_commit_window
-                    || clock.now.saturating_duration_since(first) >= self.max_session_window
-                {
-                    StrategyAction::CommitAndSync
-                } else {
-                    StrategyAction::None
+                let due = clock.now.saturating_duration_since(last) >= self.idle_commit_window
+                    || clock.now.saturating_duration_since(first) >= self.max_session_window;
+                if !due {
+                    return StrategyAction::None;
                 }
+                let in_backoff = self.last_session_attempt_at.is_some_and(|attempt| {
+                    clock.now.saturating_duration_since(attempt) < SESSION_FAILURE_BACKOFF
+                });
+                if in_backoff {
+                    return StrategyAction::None;
+                }
+                self.last_session_attempt_at = Some(clock.now);
+                StrategyAction::CommitAndSync
             }
             CommitStrategy::Scheduled => {
                 if !self.is_dirty() {
+                    let _ = self.advance_clean_slot(clock);
                     return StrategyAction::None;
                 }
-                for &(h, m) in &self.schedule_slots {
-                    if clock.hour == h && clock.minute == m {
-                        let key = clock.slot_key(h, m);
-                        let already_done =
-                            self.last_scheduled_slot.as_deref() == Some(key.as_str());
-                        let already_tried_this_minute =
-                            self.last_tick_attempt_slot.as_deref() == Some(key.as_str());
-                        if !already_done && !already_tried_this_minute {
-                            self.last_tick_attempt_slot = Some(key.clone());
-                            self.pending_scheduled_slot = Some(key);
-                            return StrategyAction::CommitAndSync;
-                        }
-                    }
+                let Some(recent_slot) = clock.most_recent_passed_slot(&self.schedule_slots) else {
+                    return StrategyAction::None;
+                };
+                let already_done = self
+                    .last_scheduled_slot
+                    .as_deref()
+                    .is_some_and(|recorded| recorded >= recent_slot.as_str());
+                let already_tried = self
+                    .last_tick_attempt_slot
+                    .as_deref()
+                    .is_some_and(|tried| tried == recent_slot.as_str());
+                if !already_done && !already_tried {
+                    self.last_tick_attempt_slot = Some(recent_slot.clone());
+                    self.pending_scheduled_slot = Some(recent_slot);
+                    return StrategyAction::CommitAndSync;
                 }
                 StrategyAction::None
             }
@@ -458,5 +494,77 @@ mod tests {
         assert!(parse_hh_mm("24:00").is_err());
         assert!(parse_hh_mm("12:60").is_err());
         assert_eq!(parse_hh_mm("09:05").unwrap(), (9, 5));
+    }
+
+    #[test]
+    fn session_backs_off_after_failed_attempt_until_cooldown_or_new_edit() {
+        let mut tracker = StrategyTracker::new(sample_policy(CommitStrategy::Session));
+        let start = Instant::now();
+        tracker.mark_dirty(start);
+
+        let due = make_clock(start + Duration::from_secs(26 * 60), 2026, 12, 29, 10, 26);
+        assert_eq!(tracker.on_tick(due), StrategyAction::CommitAndSync);
+
+        // 15 seconds later while still dirty (failed attempt): suppressed by backoff.
+        let retry_15s = make_clock(
+            start + Duration::from_secs(26 * 60 + 15),
+            2026,
+            12,
+            29,
+            10,
+            26,
+        );
+        assert_eq!(tracker.on_tick(retry_15s), StrategyAction::None);
+
+        // After 5-minute backoff expires, retries once cleanly.
+        let retry_5m = make_clock(start + Duration::from_secs(31 * 60), 2026, 12, 29, 10, 31);
+        assert_eq!(tracker.on_tick(retry_5m), StrategyAction::CommitAndSync);
+    }
+
+    #[test]
+    fn scheduled_new_repo_and_clean_slot_do_not_prematurely_commit_wip() {
+        let mut fresh = StrategyTracker::new(sample_policy(CommitStrategy::Scheduled));
+        let afternoon = make_clock(Instant::now(), 2026, 12, 29, 14, 0);
+        // Brand-new repo with existing WIP establishes baseline without immediate commit.
+        assert_eq!(
+            fresh.on_startup_dirty(afternoon, true),
+            StrategyAction::None
+        );
+        assert_eq!(fresh.last_scheduled_slot(), Some("2026-12-29 12:00"));
+
+        // Clean slot passing advances recorded slot so next-morning WIP is not misclassified.
+        let mut clean = StrategyTracker::new(sample_policy(CommitStrategy::Scheduled))
+            .with_last_scheduled_slot(Some("2026-12-28 18:00".into()));
+        let night = make_clock(Instant::now(), 2026, 12, 28, 23, 1);
+        assert_eq!(clean.on_tick(night), StrategyAction::None);
+        assert_eq!(clean.last_scheduled_slot(), Some("2026-12-28 23:00"));
+        let next_morning = make_clock(Instant::now(), 2026, 12, 29, 10, 0);
+        assert_eq!(
+            clean.on_startup_dirty(next_morning, true),
+            StrategyAction::None
+        );
+    }
+
+    #[test]
+    fn scheduled_tick_catches_sleep_crossed_slot_and_ignores_dst_fallback_repeat() {
+        let mut tracker = StrategyTracker::new(StrategyPolicy {
+            strategy: CommitStrategy::Scheduled,
+            idle_commit_minutes: 25,
+            max_session_minutes: 120,
+            schedule_slots: vec![(1, 15), (1, 45), (18, 0)],
+            remind_dirty_minutes: 60,
+        })
+        .with_last_scheduled_slot(Some("2026-11-01 01:45".into()));
+        tracker.mark_dirty(Instant::now());
+
+        // DST fall-back repeats 01:15 after 01:45 already confirmed -> must NOT double-fire.
+        let repeated_0115 = make_clock(Instant::now(), 2026, 11, 1, 1, 15);
+        assert_eq!(tracker.on_tick(repeated_0115), StrategyAction::None);
+
+        // PC slept across 18:00 and woke at 18:07 -> must still fire for 18:00 slot.
+        let woke_1807 = make_clock(Instant::now(), 2026, 11, 1, 18, 7);
+        assert_eq!(tracker.on_tick(woke_1807), StrategyAction::CommitAndSync);
+        tracker.confirm_commit();
+        assert_eq!(tracker.last_scheduled_slot(), Some("2026-11-01 18:00"));
     }
 }

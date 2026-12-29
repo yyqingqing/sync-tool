@@ -726,3 +726,32 @@ fn real_git_stash_conflict_unmerged_index_never_auto_commits() {
         "conflict markers must never be auto-committed"
     );
 }
+
+#[test]
+fn real_git_stage_all_skips_empty_diff_and_commits_via_stdin() {
+    let ws = TempWorkspace::new("stdin-empty");
+    let remote = ws.path("remote.git");
+    let local = ws.path("device-a");
+
+    init_bare_remote(&remote);
+    init_local_repo(&local, &remote, "Alice", "alice@example.com");
+
+    let adapter = GitCliAdapter::new(&local, Duration::from_secs(15));
+    // First commit via stdin with multiline Unicode message.
+    fs::write(local.join("first.md"), "hello\n").expect("write first");
+    let created = adapter
+        .stage_all_and_commit("sync: 新增 first.md\n\n新增:\n- first.md\n- 引号 \"test\" & 换行")
+        .expect("initial stdin commit");
+    assert!(created);
+
+    // Calling stage_all_and_commit when working tree is clean must return Ok(false), not error.
+    let empty_again = adapter
+        .stage_all_and_commit("sync: should not happen")
+        .expect("empty staged diff returns Ok(false)");
+    assert!(!empty_again);
+
+    let msg = git_cmd(&local, &["log", "-1", "--pretty=%B"]);
+    assert!(msg.contains("引号 \"test\" & 换行"));
+    let count = git_cmd(&local, &["rev-list", "--count", "HEAD"]);
+    assert_eq!(count.trim(), "1");
+}
