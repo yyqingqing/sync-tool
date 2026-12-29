@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getAppConfig,
   getAutostartEnabled,
@@ -16,7 +16,7 @@ import {
   syncAll,
   syncRepo,
 } from "@/api/commands";
-import { formatApiError } from "@/api/errors";
+import { formatApiError, parseApiError } from "@/api/errors";
 import { onConfigReloaded, onSnapshotsUpdated } from "@/api/events";
 import type {
   AppConfig,
@@ -39,10 +39,16 @@ export function useSyncDashboard() {
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [autostartEnabled, setAutostartEnabledState] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [initError, setInitError] = useState<string | null>(null);
+  const [busyCounts, setBusyCounts] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [toast, setToast] = useState<ToastNotice | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const initSeqRef = useRef(0);
+  const liveSnapshotRef = useRef(false);
+  const liveConfigRef = useRef(false);
+
+  const busyKeys: ReadonlySet<string> = useMemo(() => new Set(busyCounts.keys()), [busyCounts]);
 
   const showToast = useCallback((kind: "success" | "error", message: string) => {
     if (toastTimerRef.current !== null) {
@@ -64,6 +70,53 @@ export function useSyncDashboard() {
     setToast(null);
   }, []);
 
+  const loadInitialState = useCallback(async () => {
+    const seq = ++initSeqRef.current;
+    setLoading(true);
+    setInitError(null);
+    liveSnapshotRef.current = false;
+    liveConfigRef.current = false;
+
+    // Fetch autostart independently so slow registry probes never delay or clobber core state.
+    getAutostartEnabled()
+      .then((enabled) => {
+        if (mountedRef.current && seq === initSeqRef.current) {
+          setAutostartEnabledState(enabled);
+        }
+      })
+      .catch((err: unknown) => {
+        if (mountedRef.current && seq === initSeqRef.current) {
+          showToast("error", `读取开机自启状态失败：${formatApiError(err)}`);
+        }
+      });
+
+    try {
+      const [snaps, cfg, info] = await Promise.all([
+        getRepoSnapshots(),
+        getAppConfig(),
+        getRuntimeInfo(),
+      ]);
+      if (!mountedRef.current || seq !== initSeqRef.current) return;
+      if (!liveSnapshotRef.current) {
+        setSnapshots(snaps);
+      }
+      if (!liveConfigRef.current) {
+        setConfig(cfg);
+      }
+      setRuntimeInfo(info);
+      setInitError(null);
+    } catch (err: unknown) {
+      if (!mountedRef.current || seq !== initSeqRef.current) return;
+      const msg = formatApiError(err);
+      setInitError(msg);
+      showToast("error", `初始化加载失败：${msg}`);
+    } finally {
+      if (mountedRef.current && seq === initSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [showToast]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -79,64 +132,52 @@ export function useSyncDashboard() {
     let unlistenSnapshots: (() => void) | undefined;
     let unlistenConfig: (() => void) | undefined;
 
-    Promise.all([
-      getRepoSnapshots(),
-      getAppConfig(),
-      getRuntimeInfo(),
-      getAutostartEnabled()
-        .then((enabled) => ({ enabled, error: null as unknown }))
-        .catch((err: unknown) => ({ enabled: false, error: err })),
-    ])
-      .then(([snaps, cfg, info, autostart]) => {
-        if (disposed) return;
-        setSnapshots(snaps);
-        setConfig(cfg);
-        setRuntimeInfo(info);
-        setAutostartEnabledState(autostart.enabled);
-        if (autostart.error !== null) {
-          showToast("error", `读取开机自启状态失败：${formatApiError(autostart.error)}`);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!disposed) {
-          showToast("error", `初始化加载失败：${formatApiError(err)}`);
-        }
-      })
-      .finally(() => {
-        if (!disposed) {
-          setLoading(false);
-        }
-      });
+    void loadInitialState();
 
     onSnapshotsUpdated((nextSnapshots) => {
       if (!disposed) {
+        liveSnapshotRef.current = true;
         setSnapshots(nextSnapshots);
       }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlistenSnapshots = fn;
-    });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenSnapshots = fn;
+      })
+      .catch((err: unknown) => {
+        if (!disposed) {
+          showToast("error", `订阅状态事件失败：${formatApiError(err)}`);
+        }
+      });
 
     onConfigReloaded((nextConfig) => {
       if (!disposed) {
+        liveConfigRef.current = true;
         setConfig(nextConfig);
+        setInitError(null);
         getRuntimeInfo()
           .then((info) => {
             if (!disposed) setRuntimeInfo(info);
           })
           .catch(() => {});
       }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlistenConfig = fn;
-    });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenConfig = fn;
+      })
+      .catch((err: unknown) => {
+        if (!disposed) {
+          showToast("error", `订阅配置重载事件失败：${formatApiError(err)}`);
+        }
+      });
 
     return () => {
       disposed = true;
       unlistenSnapshots?.();
       unlistenConfig?.();
     };
-  }, [showToast]);
+  }, [loadInitialState, showToast]);
 
   const runAction = useCallback(
     async <T>(
@@ -144,9 +185,9 @@ export function useSyncDashboard() {
       action: () => Promise<T>,
       successMessage?: string,
     ): Promise<T | undefined> => {
-      setBusyKeys((prev) => {
-        const next = new Set(prev);
-        next.add(key);
+      setBusyCounts((prev) => {
+        const next = new Map(prev);
+        next.set(key, (next.get(key) ?? 0) + 1);
         return next;
       });
       try {
@@ -162,10 +203,12 @@ export function useSyncDashboard() {
         return undefined;
       } finally {
         if (mountedRef.current) {
-          setBusyKeys((prev) => {
-            if (!prev.has(key)) return prev;
-            const next = new Set(prev);
-            next.delete(key);
+          setBusyCounts((prev) => {
+            const count = prev.get(key);
+            if (!count) return prev;
+            const next = new Map(prev);
+            if (count <= 1) next.delete(key);
+            else next.set(key, count - 1);
             return next;
           });
         }
@@ -209,27 +252,67 @@ export function useSyncDashboard() {
 
   const handleSaveConfig = useCallback(
     async (nextConfig: AppConfig, successMsg = "配置已保存并热重载生效"): Promise<boolean> => {
-      const saved = await runAction(
-        "save-config",
-        async () => {
-          const result = await saveAppConfig(nextConfig);
-          const info = await getRuntimeInfo();
-          if (mountedRef.current) {
-            setConfig(result);
-            setRuntimeInfo(info);
+      let persisted = false;
+      setBusyCounts((prev) => {
+        const next = new Map(prev);
+        next.set("save-config", (next.get("save-config") ?? 0) + 1);
+        return next;
+      });
+      try {
+        const result = await saveAppConfig(nextConfig);
+        const info = await getRuntimeInfo();
+        persisted = true;
+        if (mountedRef.current) {
+          setConfig(result);
+          setRuntimeInfo(info);
+          setInitError(null);
+          showToast("success", successMsg);
+        }
+      } catch (err: unknown) {
+        const parsed = parseApiError(err);
+        if (parsed.code === "WATCHER_RELOAD_FAILED") {
+          // Config was already persisted and applied to RepoManager; resync UI state cleanly.
+          persisted = true;
+          try {
+            const [latestCfg, info] = await Promise.all([getAppConfig(), getRuntimeInfo()]);
+            if (mountedRef.current) {
+              setConfig(latestCfg);
+              setRuntimeInfo(info);
+            }
+          } catch {
+            // Event listener will reconcile if available.
           }
-          return result;
-        },
-        successMsg,
-      );
-      return saved !== undefined;
+        }
+        if (mountedRef.current) {
+          showToast("error", parsed.message);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setBusyCounts((prev) => {
+            const count = prev.get("save-config");
+            if (!count) return prev;
+            const next = new Map(prev);
+            if (count <= 1) next.delete("save-config");
+            else next.set("save-config", count - 1);
+            return next;
+          });
+        }
+      }
+      return persisted;
     },
-    [runAction],
+    [showToast],
   );
 
   const handleUpsertRepo = useCallback(
     async (repo: RepoConfig, originalName?: string): Promise<boolean> => {
-      if (!config) return false;
+      if (!config) {
+        showToast("error", "配置尚未加载完成，请先重试加载");
+        return false;
+      }
+      if (originalName && !config.repos.some((item) => item.name === originalName)) {
+        showToast("error", `仓库“${originalName}”已被外部修改或移出，请关闭弹窗后重试`);
+        return false;
+      }
       const nextRepos = originalName
         ? config.repos.map((item) => (item.name === originalName ? repo : item))
         : [...config.repos, repo];
@@ -238,22 +321,25 @@ export function useSyncDashboard() {
         originalName ? `已更新仓库 ${repo.name} 配置` : `已添加受管仓库 ${repo.name}`,
       );
     },
-    [config, handleSaveConfig],
+    [config, handleSaveConfig, showToast],
   );
 
   const handleRemoveRepo = useCallback(
     async (name: string): Promise<boolean> => {
-      if (!config) return false;
+      if (!config) {
+        showToast("error", "配置尚未加载完成，请先重试加载");
+        return false;
+      }
       const nextRepos = config.repos.filter((item) => item.name !== name);
       return handleSaveConfig(
         { ...config, repos: nextRepos },
         `已将 ${name} 移出托管（本地文件不受影响）`,
       );
     },
-    [config, handleSaveConfig],
+    [config, handleSaveConfig, showToast],
   );
 
-  const handleReloadFromDisk = useCallback(async (): Promise<boolean> => {
+  const handleReloadFromDisk = useCallback(async (): Promise<AppConfig | null> => {
     const loaded = await runAction(
       "reload-config",
       async () => {
@@ -262,12 +348,13 @@ export function useSyncDashboard() {
         if (mountedRef.current) {
           setConfig(cfg);
           setRuntimeInfo(info);
+          setInitError(null);
         }
         return cfg;
       },
       "已从磁盘重载配置并同步状态",
     );
-    return loaded !== undefined;
+    return loaded ?? null;
   }, [runAction]);
 
   const handleOpenPath = useCallback(
@@ -318,10 +405,12 @@ export function useSyncDashboard() {
     runtimeInfo,
     autostartEnabled,
     loading,
+    initError,
     busyKeys,
     toast,
     showToast,
     dismissToast,
+    retryInit: loadInitialState,
     syncAll: handleSyncAll,
     syncRepo: handleSyncRepo,
     setRepoPaused: handleSetRepoPaused,

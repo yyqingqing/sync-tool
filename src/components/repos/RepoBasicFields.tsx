@@ -1,4 +1,5 @@
 import { FolderSearch, RefreshCw } from "lucide-react";
+import { useId } from "react";
 import type { RepoConfig, RepoInspection } from "@/api/types";
 import { Button } from "@/components/ui/Button";
 import { RepoInspectionPanel } from "./RepoInspectionPanel";
@@ -22,12 +23,16 @@ export function RepoBasicFields({
   onBrowse,
   onReinspect,
 }: RepoBasicFieldsProps) {
+  const pathInputId = useId();
   return (
     <>
       <div className="space-y-2">
-        <span className="text-[13.5px] font-medium text-ink">本地仓库目录</span>
+        <label htmlFor={pathInputId} className="block text-[13.5px] font-medium text-ink">
+          本地仓库目录
+        </label>
         <div className="flex items-center gap-2">
           <input
+            id={pathInputId}
             type="text"
             value={form.path}
             placeholder="例如 D:\Notes\my-knowledge-base"
@@ -43,6 +48,7 @@ export function RepoBasicFields({
             disabled={!form.path.trim() || inspecting}
             onClick={onReinspect}
             title="重新探测该目录的 Git 元信息"
+            aria-label="重新探测该目录的 Git 元信息"
           >
             <RefreshCw className={`h-4 w-4 ${inspecting ? "animate-spin" : ""}`} />
           </Button>
@@ -52,6 +58,8 @@ export function RepoBasicFields({
           inspection={inspection}
           inspectError={inspectError}
           strategy={form.strategy}
+          expectedRemote={form.remote}
+          expectedBranch={form.branch}
         />
       </div>
 

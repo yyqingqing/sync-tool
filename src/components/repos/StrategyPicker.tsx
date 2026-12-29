@@ -1,6 +1,7 @@
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
 import type { CommitStrategy } from "@/api/types";
+import { normalizeScheduleSlot, normalizeScheduleSlots } from "./repoFormSchema";
 
 interface StrategyOption {
   value: CommitStrategy;
@@ -31,7 +32,6 @@ const STRATEGY_OPTIONS: StrategyOption[] = [
 ];
 
 const QUICK_SLOTS = ["12:00", "18:00", "23:00"];
-const HH_MM_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 interface StrategyPickerProps {
   strategy: CommitStrategy;
@@ -62,17 +62,17 @@ export function StrategyPicker({
   const [slotError, setSlotError] = useState<string | null>(null);
 
   const addSlot = (raw: string) => {
-    const trimmed = raw.trim();
-    if (!HH_MM_PATTERN.test(trimmed)) {
+    const normalized = normalizeScheduleSlot(raw);
+    if (!normalized) {
       setSlotError("请输入有效的 24 小时制时刻（如 09:30 或 23:00）");
       return;
     }
-    if (scheduleTimes.includes(trimmed)) {
-      setSlotError(`时刻 ${trimmed} 已存在`);
+    const existing = normalizeScheduleSlots(scheduleTimes);
+    if (existing.includes(normalized)) {
+      setSlotError(`时刻 ${normalized} 已存在`);
       return;
     }
-    const next = [...scheduleTimes, trimmed].sort();
-    onScheduleTimesChange(next);
+    onScheduleTimesChange([...existing, normalized].sort());
     setSlotError(null);
   };
 
@@ -125,6 +125,7 @@ export function StrategyPicker({
               <input
                 type="number"
                 min={1}
+                max={1440}
                 step={1}
                 value={Number.isFinite(idleCommitMinutes) ? idleCommitMinutes : ""}
                 onChange={(e) =>
@@ -141,6 +142,7 @@ export function StrategyPicker({
               <input
                 type="number"
                 min={1}
+                max={10080}
                 step={1}
                 value={Number.isFinite(maxSessionMinutes) ? maxSessionMinutes : ""}
                 onChange={(e) =>
@@ -178,9 +180,9 @@ export function StrategyPicker({
               {scheduleTimes.length === 0 ? (
                 <span className="text-[13px] text-ink-muted">请至少添加一个打卡时刻</span>
               ) : (
-                scheduleTimes.map((slot) => (
+                scheduleTimes.map((slot, idx) => (
                   <span
-                    key={slot}
+                    key={`${slot}-${idx}`}
                     className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 font-mono text-[13px] text-ink"
                   >
                     {slot}
@@ -200,6 +202,7 @@ export function StrategyPicker({
             <div className="flex items-center gap-2">
               <input
                 type="time"
+                aria-label="选择打卡时刻"
                 value={slotInput}
                 onChange={(e) => {
                   setSlotInput(e.target.value);
@@ -226,6 +229,7 @@ export function StrategyPicker({
             <input
               type="number"
               min={1}
+              max={10080}
               step={1}
               value={Number.isFinite(remindDirtyMinutes) ? remindDirtyMinutes : ""}
               onChange={(e) =>

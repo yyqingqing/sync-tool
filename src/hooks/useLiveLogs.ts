@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getRecentLogs } from "@/api/commands";
 import { formatApiError } from "@/api/errors";
 import { onSnapshotsUpdated } from "@/api/events";
@@ -20,24 +20,27 @@ function attachStableKeys(entries: LogEntry[]): KeyedLogEntry[] {
   });
 }
 
-function isBoundaryBefore(ch: string | undefined): boolean {
-  return ch === undefined || ch === "(" || ch === "," || /\s/.test(ch);
+function isBoundaryBefore(message: string, idx: number): boolean {
+  if (idx === 0) return true;
+  const ch = message[idx - 1];
+  if (ch === "(") return true;
+  if (ch === " " && idx >= 2 && message[idx - 2] === ",") return true;
+  return false;
 }
 
 function isBoundaryAfter(ch: string | undefined): boolean {
-  return ch === undefined || ch === ")" || ch === "," || /\s/.test(ch);
+  return ch === undefined || ch === ")" || ch === ",";
 }
 
-/** Exact boundary match for `repo=<name>` so `notes` never false-matches `notes-work`. */
+/** Exact boundary match for `repo=<name>` matching Rust `RingBufferLayer` field formatting. */
 function matchesRepoTag(message: string, repoName: string): boolean {
   const token = `repo=${repoName}`;
   let fromIndex = 0;
   while (fromIndex <= message.length - token.length) {
     const idx = message.indexOf(token, fromIndex);
     if (idx === -1) return false;
-    const before = idx > 0 ? message[idx - 1] : undefined;
     const after = idx + token.length < message.length ? message[idx + token.length] : undefined;
-    if (isBoundaryBefore(before) && isBoundaryAfter(after)) {
+    if (isBoundaryBefore(message, idx) && isBoundaryAfter(after)) {
       return true;
     }
     fromIndex = idx + 1;
@@ -48,60 +51,61 @@ function matchesRepoTag(message: string, repoName: string): boolean {
 export function useLiveLogs(repoNames: string[]) {
   const [logs, setLogs] = useState<KeyedLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>("ALL");
   const [repoFilter, setRepoFilter] = useState<string>("ALL");
   const [query, setQuery] = useState("");
+  const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const refresh = useCallback(async () => {
+  const fetchLogs = useCallback(async (showSpinner: boolean, surfaceError: boolean) => {
+    const seq = ++reqSeqRef.current;
+    if (showSpinner) setRefreshing(true);
     try {
       const entries = await getRecentLogs(300);
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setLogs(attachStableKeys(entries));
       setError(null);
     } catch (err: unknown) {
-      setError(formatApiError(err));
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (surfaceError) {
+        setError(formatApiError(err));
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+        if (showSpinner) setRefreshing(false);
+      }
     }
   }, []);
 
+  const refresh = useCallback(() => fetchLogs(true, true), [fetchLogs]);
+
   useEffect(() => {
+    mountedRef.current = true;
     let disposed = false;
     let unlisten: (() => void) | undefined;
 
-    getRecentLogs(300)
-      .then((entries) => {
-        if (!disposed) {
-          setLogs(attachStableKeys(entries));
-          setError(null);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!disposed) {
-          setError(formatApiError(err));
-        }
-      })
-      .finally(() => {
-        if (!disposed) setLoading(false);
-      });
+    void fetchLogs(false, true);
 
     onSnapshotsUpdated(() => {
-      if (disposed) return;
-      getRecentLogs(300)
-        .then((entries) => {
-          if (!disposed) setLogs(attachStableKeys(entries));
-        })
-        .catch(() => {});
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
+      if (!disposed) {
+        void fetchLogs(false, false);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
 
     return () => {
       disposed = true;
+      mountedRef.current = false;
       unlisten?.();
     };
-  }, []);
+  }, [fetchLogs]);
 
   const effectiveRepoFilter =
     repoFilter === "ALL" || repoNames.includes(repoFilter) ? repoFilter : "ALL";
@@ -131,6 +135,7 @@ export function useLiveLogs(repoNames: string[]) {
     logs,
     filteredLogs,
     loading,
+    refreshing,
     error,
     levelFilter,
     setLevelFilter,

@@ -10,8 +10,8 @@ export function ToastBanner({ kind, message, onDismiss }: ToastBannerProps) {
   const isError = kind === "error";
   return (
     <div
-      role="status"
-      aria-live="polite"
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
       className={`fixed right-5 bottom-5 z-50 flex max-w-md items-start gap-2.5 rounded-lg border px-3.5 py-2.5 shadow-lg ${
         isError
           ? "border-status-danger-border bg-status-danger-bg text-status-danger"
@@ -28,7 +28,7 @@ export function ToastBanner({ kind, message, onDismiss }: ToastBannerProps) {
         type="button"
         onClick={onDismiss}
         aria-label="关闭提示"
-        className="rounded p-0.5 opacity-75 hover:opacity-100 cursor-pointer"
+        className="rounded p-0.5 opacity-75 hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
       >
         <X className="h-3.5 w-3.5" />
       </button>

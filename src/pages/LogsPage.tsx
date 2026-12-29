@@ -32,6 +32,7 @@ export function LogsPage({ repoNames, onOpenPath, onCopyText }: LogsPageProps) {
     logs,
     filteredLogs,
     loading,
+    refreshing,
     error,
     levelFilter,
     setLevelFilter,
@@ -61,8 +62,8 @@ export function LogsPage({ repoNames, onOpenPath, onCopyText }: LogsPageProps) {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={refresh}>
-            <RefreshCw className="h-3.5 w-3.5" />
+          <Button size="sm" variant="secondary" loading={refreshing} onClick={refresh}>
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
             <span>刷新</span>
           </Button>
           <Button
@@ -87,7 +88,7 @@ export function LogsPage({ repoNames, onOpenPath, onCopyText }: LogsPageProps) {
           aria-label="日志级别过滤"
           className="inline-flex rounded-lg border border-border bg-surface p-0.5"
         >
-          {LEVEL_TABS.map((tab) => {
+          {LEVEL_TABS.map((tab, idx) => {
             const active = levelFilter === tab.value;
             return (
               <button
@@ -95,8 +96,18 @@ export function LogsPage({ repoNames, onOpenPath, onCopyText }: LogsPageProps) {
                 type="button"
                 role="tab"
                 aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setLevelFilter(tab.value)}
-                className={`rounded-md px-2.5 py-1 text-[12.5px] font-medium cursor-pointer transition-[background-color,color] duration-150 ${
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    const delta = e.key === "ArrowRight" ? 1 : -1;
+                    const nextIdx = (idx + delta + LEVEL_TABS.length) % LEVEL_TABS.length;
+                    const nextTab = LEVEL_TABS[nextIdx];
+                    if (nextTab) setLevelFilter(nextTab.value);
+                  }
+                }}
+                className={`rounded-md px-2.5 py-1 text-[12.5px] font-medium cursor-pointer transition-[background-color,color] duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent ${
                   active ? "bg-accent-soft text-accent-ink" : "text-ink-secondary hover:text-ink"
                 }`}
               >
@@ -124,6 +135,7 @@ export function LogsPage({ repoNames, onOpenPath, onCopyText }: LogsPageProps) {
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
           <input
             type="text"
+            aria-label="搜索日志关键词"
             value={query}
             placeholder="搜索日志关键词、分支或错误信息..."
             onChange={(e) => setQuery(e.target.value)}
@@ -132,7 +144,7 @@ export function LogsPage({ repoNames, onOpenPath, onCopyText }: LogsPageProps) {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-6 py-4">
+      <div role="tabpanel" className="flex-1 overflow-y-auto px-6 py-4">
         {error ? (
           <div className="rounded-lg border border-status-danger-border bg-status-danger-bg px-4 py-3 text-[13px] text-status-danger">
             加载日志失败：{error}

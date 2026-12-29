@@ -11,15 +11,23 @@ interface SafetySectionProps {
 
 export function SafetySection({ safety, defaultPatterns, onUpdate }: SafetySectionProps) {
   const [patternInput, setPatternInput] = useState("");
+  const [patternError, setPatternError] = useState<string | null>(null);
 
   const addPattern = () => {
     const trimmed = patternInput.trim();
-    if (!trimmed || safety.ignore_patterns.includes(trimmed)) {
-      setPatternInput("");
+    if (!trimmed) return;
+    if (trimmed === "*") {
+      setPatternError("不能添加通配符 “*”，否则将忽略全部文件监听");
+      return;
+    }
+    const lower = trimmed.toLowerCase();
+    if (safety.ignore_patterns.some((item) => item.trim().toLowerCase() === lower)) {
+      setPatternError(`忽略规则 “${trimmed}” 已存在`);
       return;
     }
     onUpdate({ ignore_patterns: [...safety.ignore_patterns, trimmed] });
     setPatternInput("");
+    setPatternError(null);
   };
 
   const removePattern = (target: string) => {
@@ -37,6 +45,7 @@ export function SafetySection({ safety, defaultPatterns, onUpdate }: SafetySecti
           <input
             type="number"
             min={1}
+            max={10240}
             step={1}
             value={Number.isFinite(safety.max_file_size_mb) ? safety.max_file_size_mb : ""}
             onChange={(e) =>
@@ -56,6 +65,7 @@ export function SafetySection({ safety, defaultPatterns, onUpdate }: SafetySecti
           <input
             type="number"
             min={0}
+            max={100000}
             step={1}
             value={
               Number.isFinite(safety.max_delete_count_per_commit)
@@ -89,9 +99,9 @@ export function SafetySection({ safety, defaultPatterns, onUpdate }: SafetySecti
         </div>
 
         <div className="mt-2 flex flex-wrap gap-2">
-          {safety.ignore_patterns.map((pattern) => (
+          {safety.ignore_patterns.map((pattern, idx) => (
             <span
-              key={pattern}
+              key={`${pattern}-${idx}`}
               className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-subtle px-2.5 py-1 font-mono text-[12.5px] text-ink"
             >
               {pattern}
@@ -110,9 +120,13 @@ export function SafetySection({ safety, defaultPatterns, onUpdate }: SafetySecti
         <div className="mt-3 flex items-center gap-2">
           <input
             type="text"
+            aria-label="新增文件监听忽略规则"
             value={patternInput}
             placeholder="输入文件或通配模式（如 *.bak、node_modules）"
-            onChange={(e) => setPatternInput(e.target.value)}
+            onChange={(e) => {
+              setPatternInput(e.target.value);
+              setPatternError(null);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
@@ -126,6 +140,9 @@ export function SafetySection({ safety, defaultPatterns, onUpdate }: SafetySecti
             <span>添加规则</span>
           </Button>
         </div>
+        {patternError ? (
+          <p className="mt-1.5 text-[12.5px] text-status-danger">{patternError}</p>
+        ) : null}
       </div>
     </section>
   );

@@ -16,20 +16,29 @@ export function RuntimePathsSection({ runtimeInfo, onOpenPath }: RuntimePathsSec
       </p>
       <dl className="mt-3 space-y-2 text-[13px]">
         <div className="flex items-center justify-between gap-4">
-          <dt className="text-ink-muted">配置文件</dt>
-          <dd className="truncate font-mono text-[12.5px] text-ink select-text">
+          <dt className="shrink-0 text-ink-muted">配置文件</dt>
+          <dd
+            title={runtimeInfo.config_path}
+            className="truncate font-mono text-[12.5px] text-ink select-text"
+          >
             {runtimeInfo.config_path}
           </dd>
         </div>
         <div className="flex items-center justify-between gap-4">
-          <dt className="text-ink-muted">状态账本</dt>
-          <dd className="truncate font-mono text-[12.5px] text-ink select-text">
+          <dt className="shrink-0 text-ink-muted">状态账本</dt>
+          <dd
+            title={runtimeInfo.state_path}
+            className="truncate font-mono text-[12.5px] text-ink select-text"
+          >
             {runtimeInfo.state_path}
           </dd>
         </div>
         <div className="flex items-center justify-between gap-4">
-          <dt className="text-ink-muted">日志目录</dt>
-          <dd className="truncate font-mono text-[12.5px] text-ink select-text">
+          <dt className="shrink-0 text-ink-muted">日志目录</dt>
+          <dd
+            title={runtimeInfo.log_dir}
+            className="truncate font-mono text-[12.5px] text-ink select-text"
+          >
             {runtimeInfo.log_dir}
           </dd>
         </div>

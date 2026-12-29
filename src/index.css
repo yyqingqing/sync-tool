@@ -1,103 +1,118 @@
 @import "tailwindcss";
 
 :root {
-  --color-canvas: #f3f5f7;
-  --color-sidebar: #ebeff3;
-  --color-surface: #ffffff;
-  --color-surface-subtle: #f7f9fb;
-  --color-surface-hover: #eef2f6;
-  --color-border: #dce2e9;
-  --color-border-strong: #c4ced9;
-  --color-ink: #111827;
-  --color-ink-secondary: #475569;
-  --color-ink-muted: #64748b;
-  --color-accent: #0f766e;
-  --color-accent-hover: #0d625c;
-  --color-accent-soft: #e6f4f1;
-  --color-accent-ink: #0b4f4a;
-  --color-status-ok: #047857;
-  --color-status-ok-bg: #ecfdf5;
-  --color-status-ok-border: #a7f3d0;
-  --color-status-warn: #b45309;
-  --color-status-warn-bg: #fffbeb;
-  --color-status-warn-border: #fde68a;
-  --color-status-info: #1d4ed8;
-  --color-status-info-bg: #eff6ff;
-  --color-status-info-border: #bfdbfe;
-  --color-status-danger: #b91c1c;
-  --color-status-danger-bg: #fef2f2;
-  --color-status-danger-border: #fecaca;
-  --color-status-muted: #475569;
-  --color-status-muted-bg: #f1f5f9;
-  --color-status-muted-border: #cbd5e1;
+  --ui-canvas: #f3f5f7;
+  --ui-sidebar: #ebeff3;
+  --ui-surface: #ffffff;
+  --ui-surface-subtle: #f7f9fb;
+  --ui-surface-hover: #eef2f6;
+  --ui-border: #dce2e9;
+  --ui-border-strong: #c4ced9;
+  --ui-ink: #111827;
+  --ui-ink-secondary: #475569;
+  --ui-ink-muted: #64748b;
+  --ui-accent: #0f766e;
+  --ui-accent-hover: #0d625c;
+  --ui-accent-solid: #0f766e;
+  --ui-accent-solid-hover: #0d625c;
+  --ui-accent-solid-ink: #ffffff;
+  --ui-accent-soft: #e6f4f1;
+  --ui-accent-ink: #0b4f4a;
+  --ui-status-ok: #047857;
+  --ui-status-ok-bg: #ecfdf5;
+  --ui-status-ok-border: #a7f3d0;
+  --ui-status-warn: #b45309;
+  --ui-status-warn-bg: #fffbeb;
+  --ui-status-warn-border: #fde68a;
+  --ui-status-info: #1d4ed8;
+  --ui-status-info-bg: #eff6ff;
+  --ui-status-info-border: #bfdbfe;
+  --ui-status-danger: #b91c1c;
+  --ui-status-danger-bg: #fef2f2;
+  --ui-status-danger-border: #fecaca;
+  --ui-danger-badge-bg: #b91c1c;
+  --ui-danger-badge-ink: #ffffff;
+  --ui-status-muted: #475569;
+  --ui-status-muted-bg: #f1f5f9;
+  --ui-status-muted-border: #cbd5e1;
   color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-canvas: #0f1419;
-    --color-sidebar: #141a21;
-    --color-surface: #182028;
-    --color-surface-subtle: #1d2630;
-    --color-surface-hover: #24303c;
-    --color-border: #283441;
-    --color-border-strong: #394858;
-    --color-ink: #f1f5f9;
-    --color-ink-secondary: #cbd5e1;
-    --color-ink-muted: #94a3b8;
-    --color-accent: #14b8a6;
-    --color-accent-hover: #2dd4bf;
-    --color-accent-soft: #113031;
-    --color-accent-ink: #99f6e4;
-    --color-status-ok: #34d399;
-    --color-status-ok-bg: #0d2b24;
-    --color-status-ok-border: #175443;
-    --color-status-warn: #fbbf24;
-    --color-status-warn-bg: #2b210e;
-    --color-status-warn-border: #614616;
-    --color-status-info: #60a5fa;
-    --color-status-info-bg: #11223b;
-    --color-status-info-border: #1f4578;
-    --color-status-danger: #f87171;
-    --color-status-danger-bg: #2f1418;
-    --color-status-danger-border: #6b212a;
-    --color-status-muted: #cbd5e1;
-    --color-status-muted-bg: #222c37;
-    --color-status-muted-border: #3a4756;
+    --ui-canvas: #0f1419;
+    --ui-sidebar: #141a21;
+    --ui-surface: #182028;
+    --ui-surface-subtle: #1d2630;
+    --ui-surface-hover: #24303c;
+    --ui-border: #283441;
+    --ui-border-strong: #394858;
+    --ui-ink: #f1f5f9;
+    --ui-ink-secondary: #cbd5e1;
+    --ui-ink-muted: #94a3b8;
+    --ui-accent: #14b8a6;
+    --ui-accent-hover: #2dd4bf;
+    --ui-accent-solid: #14b8a6;
+    --ui-accent-solid-hover: #2dd4bf;
+    --ui-accent-solid-ink: #042f2e;
+    --ui-accent-soft: #113031;
+    --ui-accent-ink: #99f6e4;
+    --ui-status-ok: #34d399;
+    --ui-status-ok-bg: #0d2b24;
+    --ui-status-ok-border: #175443;
+    --ui-status-warn: #fbbf24;
+    --ui-status-warn-bg: #2b210e;
+    --ui-status-warn-border: #614616;
+    --ui-status-info: #60a5fa;
+    --ui-status-info-bg: #11223b;
+    --ui-status-info-border: #1f4578;
+    --ui-status-danger: #f87171;
+    --ui-status-danger-bg: #2f1418;
+    --ui-status-danger-border: #6b212a;
+    --ui-danger-badge-bg: #dc2626;
+    --ui-danger-badge-ink: #ffffff;
+    --ui-status-muted: #cbd5e1;
+    --ui-status-muted-bg: #222c37;
+    --ui-status-muted-border: #3a4756;
     color-scheme: dark;
   }
 }
 
 @theme inline {
-  --color-canvas: var(--color-canvas);
-  --color-sidebar: var(--color-sidebar);
-  --color-surface: var(--color-surface);
-  --color-surface-subtle: var(--color-surface-subtle);
-  --color-surface-hover: var(--color-surface-hover);
-  --color-border: var(--color-border);
-  --color-border-strong: var(--color-border-strong);
-  --color-ink: var(--color-ink);
-  --color-ink-secondary: var(--color-ink-secondary);
-  --color-ink-muted: var(--color-ink-muted);
-  --color-accent: var(--color-accent);
-  --color-accent-hover: var(--color-accent-hover);
-  --color-accent-soft: var(--color-accent-soft);
-  --color-accent-ink: var(--color-accent-ink);
-  --color-status-ok: var(--color-status-ok);
-  --color-status-ok-bg: var(--color-status-ok-bg);
-  --color-status-ok-border: var(--color-status-ok-border);
-  --color-status-warn: var(--color-status-warn);
-  --color-status-warn-bg: var(--color-status-warn-bg);
-  --color-status-warn-border: var(--color-status-warn-border);
-  --color-status-info: var(--color-status-info);
-  --color-status-info-bg: var(--color-status-info-bg);
-  --color-status-info-border: var(--color-status-info-border);
-  --color-status-danger: var(--color-status-danger);
-  --color-status-danger-bg: var(--color-status-danger-bg);
-  --color-status-danger-border: var(--color-status-danger-border);
-  --color-status-muted: var(--color-status-muted);
-  --color-status-muted-bg: var(--color-status-muted-bg);
-  --color-status-muted-border: var(--color-status-muted-border);
+  --color-canvas: var(--ui-canvas);
+  --color-sidebar: var(--ui-sidebar);
+  --color-surface: var(--ui-surface);
+  --color-surface-subtle: var(--ui-surface-subtle);
+  --color-surface-hover: var(--ui-surface-hover);
+  --color-border: var(--ui-border);
+  --color-border-strong: var(--ui-border-strong);
+  --color-ink: var(--ui-ink);
+  --color-ink-secondary: var(--ui-ink-secondary);
+  --color-ink-muted: var(--ui-ink-muted);
+  --color-accent: var(--ui-accent);
+  --color-accent-hover: var(--ui-accent-hover);
+  --color-accent-solid: var(--ui-accent-solid);
+  --color-accent-solid-hover: var(--ui-accent-solid-hover);
+  --color-accent-solid-ink: var(--ui-accent-solid-ink);
+  --color-accent-soft: var(--ui-accent-soft);
+  --color-accent-ink: var(--ui-accent-ink);
+  --color-status-ok: var(--ui-status-ok);
+  --color-status-ok-bg: var(--ui-status-ok-bg);
+  --color-status-ok-border: var(--ui-status-ok-border);
+  --color-status-warn: var(--ui-status-warn);
+  --color-status-warn-bg: var(--ui-status-warn-bg);
+  --color-status-warn-border: var(--ui-status-warn-border);
+  --color-status-info: var(--ui-status-info);
+  --color-status-info-bg: var(--ui-status-info-bg);
+  --color-status-info-border: var(--ui-status-info-border);
+  --color-status-danger: var(--ui-status-danger);
+  --color-status-danger-bg: var(--ui-status-danger-bg);
+  --color-status-danger-border: var(--ui-status-danger-border);
+  --color-danger-badge-bg: var(--ui-danger-badge-bg);
+  --color-danger-badge-ink: var(--ui-danger-badge-ink);
+  --color-status-muted: var(--ui-status-muted);
+  --color-status-muted-bg: var(--ui-status-muted-bg);
+  --color-status-muted-border: var(--ui-status-muted-border);
   --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
 }
@@ -108,8 +123,8 @@
   #root {
     height: 100%;
     overflow: hidden;
-    background-color: var(--color-canvas);
-    color: var(--color-ink);
+    background-color: var(--ui-canvas);
+    color: var(--ui-ink);
     font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.5;
@@ -125,7 +140,7 @@
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: var(--color-border-strong) transparent;
+    scrollbar-color: var(--ui-border-strong) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -138,7 +153,7 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: var(--color-border-strong);
+    background-color: var(--ui-border-strong);
     border-radius: 999px;
     border: 2px solid transparent;
     background-clip: content-box;

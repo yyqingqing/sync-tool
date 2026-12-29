@@ -6,6 +6,8 @@ interface RepoInspectionPanelProps {
   inspection: RepoInspection | null;
   inspectError: string | null;
   strategy: CommitStrategy;
+  expectedRemote: string;
+  expectedBranch: string;
 }
 
 export function RepoInspectionPanel({
@@ -13,6 +15,8 @@ export function RepoInspectionPanel({
   inspection,
   inspectError,
   strategy,
+  expectedRemote,
+  expectedBranch,
 }: RepoInspectionPanelProps) {
   if (inspecting) {
     return (
@@ -56,12 +60,22 @@ export function RepoInspectionPanel({
     );
   }
 
+  const trimmedRemote = expectedRemote.trim();
+  const trimmedBranch = expectedBranch.trim();
   const warnings: string[] = [];
-  if (inspection.detached_head) {
+  if (inspection.detached_head || !inspection.current_branch) {
     warnings.push("当前处于游离 HEAD（detached HEAD），请先切回正式分支");
+  } else if (trimmedBranch && inspection.current_branch !== trimmedBranch) {
+    warnings.push(
+      `当前检出分支为 ${inspection.current_branch}，与目标分支 ${trimmedBranch} 不符（保存后将被安全跳过）`,
+    );
   }
   if (inspection.remotes.length === 0) {
     warnings.push("未检测到任何 Git remote，请先执行 git remote add origin <URL>");
+  } else if (trimmedRemote && !inspection.remotes.includes(trimmedRemote)) {
+    warnings.push(
+      `未找到配置的远端 ${trimmedRemote}（当前远端：${inspection.remotes.join(", ")}）`,
+    );
   }
   if (identityMissing) {
     warnings.push("未检测到完整 user.name / user.email，自动提交前需配置 git config");

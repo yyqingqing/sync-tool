@@ -12,7 +12,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-accent text-white border border-transparent hover:bg-accent-hover disabled:opacity-55",
+    "bg-accent-solid text-accent-solid-ink border border-transparent hover:bg-accent-solid-hover disabled:opacity-55",
   secondary:
     "bg-surface text-ink border border-border hover:bg-surface-hover hover:border-border-strong disabled:opacity-55",
   ghost:
@@ -40,7 +40,7 @@ export function Button({
     <button
       type={type}
       disabled={disabled || loading}
-      className={`inline-flex items-center justify-center font-medium cursor-pointer disabled:cursor-not-allowed transition-[background-color,border-color,color,opacity] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
+      className={`inline-flex items-center justify-center whitespace-nowrap font-medium cursor-pointer disabled:cursor-not-allowed transition-[background-color,border-color,color,opacity] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
       {...rest}
     >
       {children}

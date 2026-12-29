@@ -1,5 +1,5 @@
-import { FolderGit2, Pause, Play, Plus, RefreshCw, RotateCcw } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Pause, Play, Plus, RefreshCw, RotateCcw } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 import type {
   AppConfig,
   ManagedPathTarget,
@@ -9,6 +9,7 @@ import type {
 } from "@/api/types";
 import { RepoCard } from "@/components/repos/RepoCard";
 import { RepoFormModal } from "@/components/repos/RepoFormModal";
+import { ReposEmptyState } from "@/components/repos/ReposEmptyState";
 import { isAttentionStatus } from "@/components/repos/StatusBadge";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
@@ -17,7 +18,9 @@ interface ReposPageProps {
   snapshots: RepoStatusSnapshot[];
   config: AppConfig | null;
   loading: boolean;
+  initError: string | null;
   busyKeys: ReadonlySet<string>;
+  onRetryInit: () => void;
   onSyncAll: () => void;
   onSyncRepo: (name: string) => void;
   onTogglePauseAll: (nextPaused: boolean) => void;
@@ -35,7 +38,9 @@ export function ReposPage({
   snapshots,
   config,
   loading,
+  initError,
   busyKeys,
+  onRetryInit,
   onSyncAll,
   onSyncRepo,
   onTogglePauseAll,
@@ -51,6 +56,8 @@ export function ReposPage({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRepo, setEditingRepo] = useState<RepoConfig | null>(null);
   const [deletingName, setDeletingName] = useState<string | null>(null);
+  const deletingNameRef = useRef<string | null>(null);
+  const savingConfig = busyKeys.has("save-config");
 
   const stats = useMemo(() => {
     const total = snapshots.length;
@@ -60,9 +67,13 @@ export function ReposPage({
     return { total, synced, attention, allPaused };
   }, [snapshots]);
 
-  const existingNames = useMemo(() => (config?.repos ?? []).map((r) => r.name), [config]);
+  const existingRepos = useMemo(
+    () => (config?.repos ?? []).map((r) => ({ name: r.name, path: r.path })),
+    [config],
+  );
 
   const openAddModal = () => {
+    if (!config) return;
     setEditingRepo(null);
     setModalOpen(true);
   };
@@ -74,10 +85,25 @@ export function ReposPage({
     setModalOpen(true);
   };
 
+  const openDeleteModal = (name: string) => {
+    deletingNameRef.current = name;
+    setDeletingName(name);
+  };
+
+  const closeDeleteModal = () => {
+    if (savingConfig) return;
+    deletingNameRef.current = null;
+    setDeletingName(null);
+  };
+
   const confirmDelete = async () => {
-    if (!deletingName) return;
-    const ok = await onRemoveRepo(deletingName);
-    if (ok) setDeletingName(null);
+    const target = deletingName;
+    if (!target) return;
+    const ok = await onRemoveRepo(target);
+    if (ok && deletingNameRef.current === target) {
+      deletingNameRef.current = null;
+      setDeletingName(null);
+    }
   };
 
   return (
@@ -108,7 +134,6 @@ export function ReposPage({
             />
             <span>全部立即同步</span>
           </Button>
-
           <Button
             variant="secondary"
             size="sm"
@@ -119,7 +144,6 @@ export function ReposPage({
             {stats.allPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
             <span>{stats.allPaused ? "恢复全部" : "暂停全部"}</span>
           </Button>
-
           <Button
             variant="ghost"
             size="sm"
@@ -130,8 +154,7 @@ export function ReposPage({
             <RotateCcw className="h-3.5 w-3.5" />
             <span>重载配置</span>
           </Button>
-
-          <Button variant="primary" size="sm" onClick={openAddModal}>
+          <Button variant="primary" size="sm" disabled={loading || !config} onClick={openAddModal}>
             <Plus className="h-4 w-4" />
             <span>添加仓库</span>
           </Button>
@@ -143,37 +166,13 @@ export function ReposPage({
           <div className="flex h-48 items-center justify-center text-[13.5px] text-ink-muted">
             正在读取同步引擎状态...
           </div>
-        ) : snapshots.length === 0 ? (
-          <div className="mx-auto mt-10 max-w-xl rounded-xl border border-border bg-surface p-8 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-accent-soft text-accent">
-              <FolderGit2 className="h-6 w-6" />
-            </div>
-            <h2 className="mt-4 text-[17px] font-semibold text-ink">还没有受管 Git 仓库</h2>
-            <p className="mt-1.5 text-[13.5px] leading-relaxed text-ink-secondary">
-              添加任意本地笔记库、文档库或代码仓库后，sync-tool
-              会在后台独立监听并保持纯线性提交历史，关闭本窗口后仍驻留系统托盘。
-            </p>
-            <div className="mt-5 flex justify-center">
-              <Button variant="primary" onClick={openAddModal}>
-                <Plus className="h-4 w-4" />
-                <span>添加第一个仓库</span>
-              </Button>
-            </div>
-            <div className="mt-6 grid grid-cols-3 gap-3 border-t border-border pt-5 text-left text-[12.5px] text-ink-muted">
-              <div>
-                <div className="font-medium text-ink">选择本地目录</div>
-                <p className="mt-0.5">自动探测 Git 分支、远端与提交身份</p>
-              </div>
-              <div>
-                <div className="font-medium text-ink">指定线性策略</div>
-                <p className="mt-0.5">停笔打包、定点打卡或只拉推不代提交</p>
-              </div>
-              <div>
-                <div className="font-medium text-ink">轻量常驻托盘</div>
-                <p className="mt-0.5">锁屏与关机自动收尾，冲突绝不丢字</p>
-              </div>
-            </div>
-          </div>
+        ) : !config || snapshots.length === 0 ? (
+          <ReposEmptyState
+            hasConfig={config !== null}
+            initError={initError}
+            onRetryInit={onRetryInit}
+            onAddRepo={openAddModal}
+          />
         ) : (
           <div className="mx-auto max-w-5xl space-y-3">
             {snapshots.map((snap) => (
@@ -185,7 +184,7 @@ export function ReposPage({
                 onTogglePause={onTogglePauseRepo}
                 onOpenFolder={(name) => onOpenPath({ kind: "repo_dir", name })}
                 onEdit={openEditModal}
-                onDelete={(name) => setDeletingName(name)}
+                onDelete={openDeleteModal}
                 onCopyText={onCopyText}
               />
             ))}
@@ -196,7 +195,7 @@ export function ReposPage({
       <RepoFormModal
         open={modalOpen}
         editingRepo={editingRepo}
-        existingNames={existingNames}
+        existingRepos={existingRepos}
         onClose={() => setModalOpen(false)}
         onPickDirectory={onPickDirectory}
         onInspectPath={onInspectPath}
@@ -205,15 +204,16 @@ export function ReposPage({
 
       <Modal
         open={deletingName !== null}
-        onClose={() => setDeletingName(null)}
+        closeDisabled={savingConfig}
+        onClose={closeDeleteModal}
         title="移出受管仓库"
         widthClass="max-w-md"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setDeletingName(null)}>
+            <Button variant="secondary" disabled={savingConfig} onClick={closeDeleteModal}>
               取消
             </Button>
-            <Button variant="danger" loading={busyKeys.has("save-config")} onClick={confirmDelete}>
+            <Button variant="danger" loading={savingConfig} onClick={confirmDelete}>
               确认移出托管
             </Button>
           </>

@@ -3,13 +3,20 @@ import type { CommitStrategy, ConflictStrategy, RepoConfig, RepoInspection } fro
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { RepoBasicFields } from "./RepoBasicFields";
-import { createDefaultRepoForm, inferFolderName, validateRepoForm } from "./repoFormSchema";
+import {
+  createDefaultRepoForm,
+  type ExistingRepoRef,
+  inferFolderName,
+  normalizeScheduleSlots,
+  sanitizeInactiveStrategyFields,
+  validateRepoForm,
+} from "./repoFormSchema";
 import { StrategyPicker } from "./StrategyPicker";
 
 interface RepoFormModalProps {
   open: boolean;
   editingRepo: RepoConfig | null;
-  existingNames: string[];
+  existingRepos: ExistingRepoRef[];
   onClose: () => void;
   onPickDirectory: () => Promise<string | null>;
   onInspectPath: (path: string) => Promise<RepoInspection>;
@@ -19,7 +26,7 @@ interface RepoFormModalProps {
 export function RepoFormModal({
   open,
   editingRepo,
-  existingNames,
+  existingRepos,
   onClose,
   onPickDirectory,
   onInspectPath,
@@ -32,24 +39,40 @@ export function RepoFormModal({
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const inspectSeqRef = useRef(0);
+  const sessionSeqRef = useRef(0);
 
   useEffect(() => {
     inspectSeqRef.current += 1;
+    sessionSeqRef.current += 1;
     if (!open) {
       setInspecting(false);
       return;
     }
-    setForm(editingRepo ? { ...editingRepo } : createDefaultRepoForm());
+    setForm(
+      editingRepo
+        ? {
+            ...editingRepo,
+            schedule_times: normalizeScheduleSlots(editingRepo.schedule_times),
+          }
+        : createDefaultRepoForm(),
+    );
     setInspection(null);
     setInspecting(false);
     setInspectError(null);
     setFormError(null);
     return () => {
       inspectSeqRef.current += 1;
+      sessionSeqRef.current += 1;
     };
   }, [open, editingRepo]);
 
   const patchForm = (patch: Partial<RepoConfig>) => {
+    if (patch.path !== undefined) {
+      inspectSeqRef.current += 1;
+      setInspection(null);
+      setInspectError(null);
+      setInspecting(false);
+    }
     setForm((prev) => ({ ...prev, ...patch }));
   };
 
@@ -83,8 +106,9 @@ export function RepoFormModal({
   };
 
   const handleBrowse = async () => {
+    const session = sessionSeqRef.current;
     const picked = await onPickDirectory();
-    if (!picked) return;
+    if (!picked || session !== sessionSeqRef.current) return;
     setForm((prev) => ({
       ...prev,
       path: picked,
@@ -95,34 +119,41 @@ export function RepoFormModal({
   };
 
   const handleSave = async () => {
-    const err = validateRepoForm(form, existingNames, editingRepo?.name);
+    const err = validateRepoForm(form, existingRepos, editingRepo?.name);
     if (err) {
       setFormError(err);
       return;
     }
+    const session = sessionSeqRef.current;
     setFormError(null);
     setSubmitting(true);
     try {
+      const sanitized = sanitizeInactiveStrategyFields(form, editingRepo);
       const normalized: RepoConfig = {
-        ...form,
-        name: form.name.trim(),
-        path: form.path.trim(),
-        remote: form.remote.trim(),
-        branch: form.branch.trim(),
-        commit_message_template: form.commit_message_template?.trim()
-          ? form.commit_message_template.trim()
+        ...sanitized,
+        name: sanitized.name.trim(),
+        path: sanitized.path.trim(),
+        remote: sanitized.remote.trim(),
+        branch: sanitized.branch.trim(),
+        commit_message_template: sanitized.commit_message_template?.trim()
+          ? sanitized.commit_message_template.trim()
           : null,
       };
       const ok = await onSubmit(normalized, editingRepo?.name);
-      if (ok) onClose();
+      if (ok && session === sessionSeqRef.current) {
+        onClose();
+      }
     } finally {
-      setSubmitting(false);
+      if (session === sessionSeqRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
   return (
     <Modal
       open={open}
+      closeDisabled={submitting}
       onClose={onClose}
       title={editingRepo ? `编辑仓库 · ${editingRepo.name}` : "添加受管仓库"}
       subtitle="选择任意本地 Git 仓库目录并指定线性同步策略，保存后即刻热重载生效"

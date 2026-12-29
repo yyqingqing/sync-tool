@@ -51,7 +51,10 @@ export function RepoCard({
                 {snapshot.remote}/{snapshot.branch}
               </span>
               <span className="text-border-strong">·</span>
-              <span className="truncate font-mono text-[12.5px] text-ink-muted select-text">
+              <span
+                title={snapshot.path}
+                className="truncate font-mono text-[12.5px] text-ink-muted select-text"
+              >
                 {snapshot.path}
               </span>
             </div>
@@ -118,7 +121,9 @@ export function RepoCard({
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5 text-[13px]">
-          <p className="min-w-0 flex-1 text-ink-secondary select-text">{snapshot.detail}</p>
+          <p className="min-w-0 flex-1 break-words text-ink-secondary select-text">
+            {snapshot.detail}
+          </p>
           <span className="shrink-0 text-[12.5px] text-ink-muted tabular-nums">
             {snapshot.last_sync_at ? `上次同步 ${snapshot.last_sync_at}` : "尚未完成首次同步"}
           </span>
@@ -147,8 +152,13 @@ export function RepoCard({
                 <span>复制分支名</span>
               </Button>
             ) : null}
-            <Button size="sm" variant="danger" onClick={() => onSync(snapshot.name)}>
-              <RefreshCw className="h-3.5 w-3.5" />
+            <Button
+              size="sm"
+              variant="danger"
+              loading={isSyncing}
+              onClick={() => onSync(snapshot.name)}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`} />
               <span>重试恢复</span>
             </Button>
           </div>

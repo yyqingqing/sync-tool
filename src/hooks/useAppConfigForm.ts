@@ -10,6 +10,27 @@ export const DEFAULT_IGNORE_PATTERNS = [
   ".DS_Store",
 ];
 
+/** Mirrors Rust `sanitize_branch_token` so live commit previews match actual commits. */
+export function sanitizeMachineName(input: string): string {
+  const cleaned = input.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+  return cleaned.length > 0 ? cleaned : "PC";
+}
+
+function normalizeIgnorePatterns(patterns: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of patterns) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "*") continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 export function useAppConfigForm(
   savedConfig: AppConfig | null,
   onSave: (nextConfig: AppConfig, successMsg?: string) => Promise<boolean>,
@@ -17,7 +38,6 @@ export function useAppConfigForm(
   const [general, setGeneral] = useState<GeneralConfig | null>(null);
   const [safety, setSafety] = useState<SafetyConfig | null>(null);
   const [saving, setSaving] = useState(false);
-  const forceSyncRef = useRef(true);
 
   const isDirty = useMemo(() => {
     if (!savedConfig || !general || !safety) return false;
@@ -28,34 +48,50 @@ export function useAppConfigForm(
   }, [savedConfig, general, safety]);
 
   const isDirtyRef = useRef(false);
-  isDirtyRef.current = isDirty;
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
 
+  const initializedRef = useRef(false);
   useEffect(() => {
     if (!savedConfig) return;
-    // Preserve unsaved user edits when background config reloads occur, unless explicitly synced.
-    if (!isDirtyRef.current || forceSyncRef.current) {
+    // Sync on initial load or when the user has no unsaved edits.
+    if (!initializedRef.current || !isDirtyRef.current) {
+      initializedRef.current = true;
       setGeneral(savedConfig.general);
       setSafety(savedConfig.safety);
-      forceSyncRef.current = false;
     }
   }, [savedConfig]);
 
   const validationError = useMemo(() => {
     if (!general || !safety) return null;
-    if (!Number.isInteger(general.poll_interval_seconds) || general.poll_interval_seconds < 30) {
-      return "后台巡检间隔必须为不小于 30 的整数（秒）";
-    }
-    if (!Number.isInteger(general.git_timeout_seconds) || general.git_timeout_seconds < 5) {
-      return "Git 命令超时时间必须为不小于 5 的整数（秒）";
-    }
-    if (!Number.isInteger(safety.max_file_size_mb) || safety.max_file_size_mb < 1) {
-      return "单文件大小熔断阈值必须为大于 0 的整数（MB）";
+    if (
+      !Number.isSafeInteger(general.poll_interval_seconds) ||
+      general.poll_interval_seconds < 30 ||
+      general.poll_interval_seconds > 86400
+    ) {
+      return "后台巡检间隔必须为 30 ~ 86400 之间的整数（秒）";
     }
     if (
-      !Number.isInteger(safety.max_delete_count_per_commit) ||
-      safety.max_delete_count_per_commit < 0
+      !Number.isSafeInteger(general.git_timeout_seconds) ||
+      general.git_timeout_seconds < 5 ||
+      general.git_timeout_seconds > 600
     ) {
-      return "单次最大删除文件数必须为非负整数";
+      return "Git 命令超时时间必须为 5 ~ 600 之间的整数（秒）";
+    }
+    if (
+      !Number.isSafeInteger(safety.max_file_size_mb) ||
+      safety.max_file_size_mb < 1 ||
+      safety.max_file_size_mb > 10240
+    ) {
+      return "单文件大小熔断阈值必须为 1 ~ 10240 之间的整数（MB）";
+    }
+    if (
+      !Number.isSafeInteger(safety.max_delete_count_per_commit) ||
+      safety.max_delete_count_per_commit < 0 ||
+      safety.max_delete_count_per_commit > 100000
+    ) {
+      return "单次最大删除文件数必须为 0 ~ 100000 之间的整数";
     }
     return null;
   }, [general, safety]);
@@ -68,16 +104,17 @@ export function useAppConfigForm(
     setSafety((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
 
+  const resetTo = useCallback((cfg: AppConfig) => {
+    initializedRef.current = true;
+    isDirtyRef.current = false;
+    setGeneral(cfg.general);
+    setSafety(cfg.safety);
+  }, []);
+
   const discard = useCallback(() => {
     if (!savedConfig) return;
-    forceSyncRef.current = true;
-    setGeneral(savedConfig.general);
-    setSafety(savedConfig.safety);
-  }, [savedConfig]);
-
-  const requestSyncFromNextReload = useCallback(() => {
-    forceSyncRef.current = true;
-  }, []);
+    resetTo(savedConfig);
+  }, [savedConfig, resetTo]);
 
   const save = useCallback(async () => {
     if (!savedConfig || !general || !safety || validationError) return;
@@ -89,19 +126,24 @@ export function useAppConfigForm(
         ? general.commit_message_template.trim()
         : null,
     };
+    const normalizedSafety: SafetyConfig = {
+      ...safety,
+      ignore_patterns: normalizeIgnorePatterns(safety.ignore_patterns),
+    };
     setSaving(true);
     try {
       const ok = await onSave(
         {
           general: normalizedGeneral,
-          safety,
+          safety: normalizedSafety,
           repos: savedConfig.repos,
         },
         "全局与安全设置已保存并热重载生效",
       );
       if (ok) {
-        forceSyncRef.current = true;
+        isDirtyRef.current = false;
         setGeneral(normalizedGeneral);
+        setSafety(normalizedSafety);
       }
     } finally {
       setSaving(false);
@@ -117,7 +159,7 @@ export function useAppConfigForm(
     updateGeneral,
     updateSafety,
     discard,
-    requestSyncFromNextReload,
+    resetTo,
     save,
   };
 }
