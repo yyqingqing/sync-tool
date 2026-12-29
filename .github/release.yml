@@ -1,0 +1,16 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: "✨ 新功能"
+      labels:
+        - enhancement
+        - feature
+    - title: "🐛 问题修复与安全加固"
+      labels:
+        - bug
+        - security
+    - title: "🔧 工程与其他变更"
+      labels:
+        - "*"

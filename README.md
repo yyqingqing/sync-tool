@@ -38,6 +38,8 @@
    .\scripts\build-release.ps1 -PortableOnly
    ```
    > 提示：Windows 10/11 原生系统通知依赖开始菜单快捷方式注册的应用标识（AUMID），建议优先使用 NSIS 安装版获得完整通知支持；绿色单文件版在未安装环境下可能被系统抑制弹窗通知。
+   >
+   > **GitHub Actions 自动发版**：同步更新 `tauri.conf.json`、`src-tauri/Cargo.toml`、`package.json` 三端版本号后，推送匹配标签（如 `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`），`.github/workflows/release.yml` 将自动过门禁并生成包含 NSIS 安装包、绿色版与 `SHA256SUMS.txt` 的 Release 草稿。
 5. 常用启动参数：
    ```powershell
    .\src-tauri\target\release\sync-tool.exe --check-config
@@ -49,6 +51,11 @@
 
 ```text
 sync-tool/
+├── .github/
+│   ├── release.yml               # GitHub Release Notes 自动分类模板
+│   └── workflows/
+│       ├── ci.yml                # Push / PR 自动双栈门禁 CI
+│       └── release.yml           # v*.*.* Tag 自动门禁 + Release 打包发布
 ├── package.json / pnpm-lock.yaml / biome.json / tsconfig.json / vite.config.ts
 ├── config.example.toml
 ├── scripts/

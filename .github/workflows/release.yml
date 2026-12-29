@@ -1,0 +1,98 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      skip_gate:
+        description: "Skip quality gate (debug only; default false)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Git tag matches application version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $conf = Get-Content -Path "src-tauri/tauri.conf.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($tagVer -ne $conf.version) {
+            throw "Git Tag ($tagVer) 与 src-tauri/tauri.conf.json 版本号 ($($conf.version)) 不一致，已中止发布。"
+          }
+          Write-Host "[OK] Tag v$tagVer 与应用版本号一致"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build verified Release artifacts
+        shell: pwsh
+        run: |
+          if ("${{ inputs.skip_gate }}" -eq "true" -and "${{ github.event_name }}" -eq "workflow_dispatch") {
+            .\scripts\build-release.ps1 -SkipGate
+          } else {
+            .\scripts\build-release.ps1
+          }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-tool-windows-${{ github.ref_name }}
+          retention-days: 7
+          path: |
+            src-tauri/target/release/bundle/nsis/sync-tool_*_x64-setup.exe
+            src-tauri/target/release/sync-tool.exe
+            src-tauri/target/release/SHA256SUMS.txt
+
+      - name: Create GitHub Release (Draft)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          body: |
+            ### 下载说明（Windows x64）
+
+            - **推荐：`sync-tool_*_x64-setup.exe`** — 中文免管理员（Current User）安装包，自动创建开始菜单快捷方式以获得完整 Windows 原生系统通知支持。
+            - **绿色版：`sync-tool.exe`** — 单文件便携版，开箱即用（未注册开始菜单快捷方式时系统通知可能被 Windows 抑制）。
+            - **完整性校验：`SHA256SUMS.txt`** — 可在 PowerShell 中运行 `Get-FileHash <文件名> -Algorithm SHA256` 核对哈希值。
+
+            > 首次运行前请确保已安装 **Git for Windows**（`git.exe` 在 `PATH` 中，或在应用「全局设置」中指定路径）。开源无签名可执行文件若触发 Windows SmartScreen 提示，可点击「更多信息 → 仍要运行」。
+
+            ---
+          files: |
+            src-tauri/target/release/bundle/nsis/sync-tool_*_x64-setup.exe
+            src-tauri/target/release/sync-tool.exe
+            src-tauri/target/release/SHA256SUMS.txt
